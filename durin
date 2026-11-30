@@ -1,6 +1,7 @@
 #!/bin/sh
-# Run Durin with the settings in .env.local.   ./durin         serve
-#                                              ./durin owner   print a link that makes an owner account
+# Run Durin with the settings in .env.local.   ./durin                serve
+#                                              ./durin owner          print a link that makes an owner account
+#                                              ./durin remove <name>  delete an account (not the last owner)
 cd "$(dirname "$0")" || exit 1
 set -a
 [ -f .env.local ] && . ./.env.local

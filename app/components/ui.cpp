@@ -72,6 +72,7 @@ html::Node owner_panel(std::string_view owner_id, std::string_view new_link) {
     auto db = resources::main_db();
     const auto everyone = durin::people(db);
     const auto invites = durin::open_invites(db);
+    const auto owners = std::ranges::count_if(everyone, [](const durin::Person& p) { return p.owner; });
     const std::string me(owner_id);
     return html::div{OWNER_PANEL, styles::rows,
         html::h2{styles::subheading, "People"},
@@ -80,7 +81,7 @@ html::Node owner_panel(std::string_view owner_id, std::string_view new_link) {
                 html::div{styles::grow,
                     html::div{styles::row_name, durin::shown_name(p.name), p.owner ? " · owner" : ""},
                     html::div{styles::meta, std::format("{} passkey{} · joined {}", p.passkeys, p.passkeys == 1 ? "" : "s", date_text(p.created_at))}},
-                p.owner || p.user_id == me ? html::Node{}
+                p.user_id == me || (p.owner && owners <= 1) ? html::Node{}
                     : html::Node(html::button{styles::btn, styles::btn_quiet, html::attr.type("button"), htmx::attr::post(urls::people_remove),
                           htmx::attr::vals(R"({"user_id":")" + p.user_id + R"("})"), htmx::attr::target(OWNER_PANEL), htmx::attr::swap_outer_html(),
                           htmx::attr::confirm("Remove " + durin::shown_name(p.name) + "? Their passkeys and sign-ins end now."), "Remove"})};

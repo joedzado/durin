@@ -297,6 +297,11 @@ auto name_of(H& h, std::string_view user_id) -> std::string {
 }
 
 template<typename H>
+auto id_of(H& h, std::string_view name) -> std::optional<std::string> {
+    return h.template scalar<std::string>("SELECT user_id FROM durin_users WHERE name = ?", lower(name));
+}
+
+template<typename H>
 auto name_taken(H& h, std::string_view name) -> bool {
     return h.template scalar<long long>("SELECT COUNT(*) FROM durin_users WHERE name = ?", std::string(name)).value_or(0) > 0;
 }
@@ -494,14 +499,21 @@ auto people(H& h) -> std::vector<Person> {
     return out;
 }
 
-// Delete an account that is not an owner's, with its passkeys, sessions and invites.
+// Delete an account with its passkeys, sessions, codes and invites. Refuses to remove the caller
+// (`actor_id`, if given) or the last remaining owner.
 template<typename H>
-auto remove_person(H& h, std::string_view user_id, long long t = now()) -> bool {
-    if (is_owner(h, user_id) || name_of(h, user_id).empty()) return false;
-    sign_out_everywhere(h, user_id, t);
-    h.exec("DELETE FROM durin_invites WHERE created_by = ?", std::string(user_id));
-    h.exec("DELETE FROM durin_sessions WHERE user_id = ?", std::string(user_id));
-    h.exec("DELETE FROM durin_users WHERE user_id = ?", std::string(user_id));
+auto remove_person(H& h, std::string_view user_id, std::string_view actor_id = {}, long long t = now()) -> bool {
+    if (user_id.empty() || (!actor_id.empty() && user_id == actor_id)) return false;
+    {
+        web::auth::detail::Tx<H> tx(h);
+        if (name_of(h, user_id).empty()) return false;
+        if (is_owner(h, user_id) && owner_count(h) <= 1) return false;
+        sign_out_everywhere(h, user_id, t);
+        h.exec("DELETE FROM durin_invites WHERE created_by = ?", std::string(user_id));
+        h.exec("DELETE FROM durin_sessions WHERE user_id = ?", std::string(user_id));
+        h.exec("DELETE FROM durin_users WHERE user_id = ?", std::string(user_id));
+        tx.commit();
+    }
     return web::auth::delete_user(h, user_id);
 }
 

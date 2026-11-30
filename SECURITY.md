@@ -37,7 +37,7 @@ Durin sits in front of other applications and decides who may reach them, so thi
 
 - **Per-app permissions.** Every account opens every gated host. An app that needs more must decide for itself from the user header.
 - **Audit logging beyond the log file.** Sign-ins, sign-ups, invites and removals are logged by account name; denied requests are not.
-- **Demoting owners.** Owners cannot be removed from the web. Whoever holds an owner's passkey can invite anyone.
+- **Demoting owners.** An owner can remove another owner (from the account page or `./durin remove <name>`) only when another owner remains; the last owner and self cannot be removed. Whoever holds an owner's passkey can invite or remove others.
 - **Protection from a compromised proxy or host.** Either can mint what Durin would answer.
 - **On-demand certificates for a public domain, unless you list them.** `GET /.durin/ask` approves the auth host and any name under a single-label domain (a private suffix). A domain with a dot is refused, so strangers cannot spend a public issuer's quota on made-up names. Set `DURIN_CERT_HOSTS` to the only app hosts that should get one.
 - **Hiding the session cookie from apps.** The proxy forwards the host's `__Host-durin` cookie to the app unless you strip it; the app can use it only on its own host.

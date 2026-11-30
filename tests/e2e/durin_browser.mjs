@@ -15,6 +15,7 @@ import { join } from "node:path";
 
 const [, , CHROME, CA_CRT, ADDR = "127.0.0.1"] = process.argv;
 const OWNER_LINK = process.env.OWNER_LINK || "";
+const OWNER_CMD = process.env.OWNER_CMD || "";
 const AUTH = process.env.DURIN_AUTH_HOST || "";
 const [APP1, APP2, APP3] = (process.env.E2E_APPS || "").split(",");
 if (!AUTH || !APP3) { console.log("set DURIN_AUTH_HOST and E2E_APPS (three hosts)"); process.exit(2); }
@@ -178,6 +179,7 @@ try {
   check(await gpost("/people/invite", {}) === 403, "a non-owner cannot make invites");
 
   await gcdp("Network.clearBrowserCookies");
+  await ggoto("about:blank");
   await ggoto(link);
   const usedInvite = await gev(`document.getElementById("invite-code")?.value ?? ""`);
   check(usedInvite.length > 10 && await gpost("/passkey/register/options", { name: "other", invite: usedInvite }) === 403, "an invite works only once");
@@ -202,6 +204,31 @@ try {
   check(await until(`!document.getElementById("owner-panel").textContent.includes("Guest")`, "guest gone"), "the owner removes the account");
   check(!(await ev(`[...document.querySelectorAll("#owner-panel .row")].some((r) => r.textContent.includes("owner") && r.querySelector("button"))`)),
     "the owner's own row has no Remove button");
+
+  // 9b. A second owner can be removed by the first owner, but cannot remove themselves
+  if (OWNER_CMD) {
+    const owner2Link = execFileSync("sh", ["-c", OWNER_CMD], { encoding: "utf8" }).trim();
+    await gcdp("Network.clearBrowserCookies");
+    await ggoto("about:blank");
+    await ggoto(owner2Link);
+    await gev(`document.getElementById("join-name").value = "owner2"`);
+    await gev(`document.querySelector("[data-durin=join]").click()`);
+    check(await guntil(`document.querySelector("h1")?.textContent === "Signed in as Owner2"`, "owner2 signed in"), "a second owner link makes a second owner");
+    check(await gev(`!!document.getElementById("owner-panel")`), "second owner sees the owner panel");
+    check(!(await gev(`[...document.querySelectorAll("#owner-panel .row")].find((r) => r.textContent.includes("Owner2"))?.querySelector("button")`)),
+      "second owner's own row has no Remove button");
+
+    await goto(`https://${AUTH}/`);
+    check(await ev(`!![...document.querySelectorAll("#owner-panel .row")].find((r) => r.textContent.includes("Owner2"))?.querySelector("button")`),
+      "first owner sees a Remove button on second owner");
+    await ev(`window.confirm = () => true`);
+    await ev(`[...document.querySelectorAll("#owner-panel .row")].find((r) => r.textContent.includes("Owner2")).querySelector("button").click()`);
+    check(await until(`!document.getElementById("owner-panel").textContent.includes("Owner2")`, "owner2 gone"), "first owner removes second owner");
+    check(!(await ev(`[...document.querySelectorAll("#owner-panel .row")].some((r) => r.textContent.includes("owner") && r.querySelector("button"))`)),
+      "last remaining owner has no Remove button");
+    await ggoto(`https://${AUTH}/`);
+    check(await guntil(`!!document.querySelector("[data-durin=signin]")`, "owner2 signed out"), "removed owner's session is ended");
+  }
   await send("Target.disposeBrowserContext", { browserContextId });
   // 10. A signed-in user adds a second passkey (a fresh authenticator: the first one already holds one)
   await goto(`https://${AUTH}/`);
