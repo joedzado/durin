@@ -499,15 +499,15 @@ auto people(H& h) -> std::vector<Person> {
     return out;
 }
 
-// Delete an account with its passkeys, sessions, codes and invites. Refuses to remove the caller
-// (`actor_id`, if given) or the last remaining owner.
+// Delete an account with its passkeys, sessions, codes and invites. Owners are only removed when
+// `allow_owner` is true (CLI), and never if they are the last remaining owner.
 template<typename H>
-auto remove_person(H& h, std::string_view user_id, std::string_view actor_id = {}, long long t = now()) -> bool {
-    if (user_id.empty() || (!actor_id.empty() && user_id == actor_id)) return false;
+auto remove_person(H& h, std::string_view user_id, bool allow_owner = false, long long t = now()) -> bool {
+    if (user_id.empty()) return false;
     {
         web::auth::detail::Tx<H> tx(h);
         if (name_of(h, user_id).empty()) return false;
-        if (is_owner(h, user_id) && owner_count(h) <= 1) return false;
+        if (is_owner(h, user_id) && (!allow_owner || owner_count(h) <= 1)) return false;
         sign_out_everywhere(h, user_id, t);
         h.exec("DELETE FROM durin_invites WHERE created_by = ?", std::string(user_id));
         h.exec("DELETE FROM durin_sessions WHERE user_id = ?", std::string(user_id));
