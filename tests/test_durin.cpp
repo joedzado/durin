@@ -328,22 +328,21 @@ TEST_CASE("owners are counted, listed first, and cannot be removed; anyone else 
     const long long t = 5'000'000;
     const auto in = durin::sign_in(h, bob, true, s, t);
     const auto code = durin::mint_invite(h, bob, s, t);
-    CHECK_FALSE(durin::remove_person(h, ann, {}, t));
-    CHECK_FALSE(durin::remove_person(h, ann, ann, t));
-    CHECK(durin::remove_person(h, bob, ann, t + 1));
+    CHECK_FALSE(durin::remove_person(h, ann, false, t));
+    CHECK_FALSE(durin::remove_person(h, ann, true, t));
+    CHECK(durin::remove_person(h, bob, false, t + 1));
     CHECK_FALSE(durin::check(h, in.token, "auth.example.test", s, t + 2));
     CHECK(durin::name_of(h, bob).empty());
     CHECK_FALSE(durin::invite_ok(h, code, t + 2)); // a removed person's invites go with them
     CHECK(durin::user_count(h) == 1);
-    CHECK_FALSE(durin::remove_person(h, "no-such-user", ann, t));
+    CHECK_FALSE(durin::remove_person(h, "no-such-user", false, t));
 
-    // A second owner can be removed by another owner (or CLI), cascading passkeys, sessions, codes and invites;
-    // self-removal and removing the last owner are refused.
+    // A second owner cannot be removed from the web (allow_owner=false), only from CLI (allow_owner=true),
+    // cascading passkeys, sessions, codes and invites; removing the last owner is always refused.
     const auto pat = make_user(h, "pat", true);
     CHECK(durin::owner_count(h) == 2);
     CHECK(durin::id_of(h, "Pat") == pat);
-    CHECK_FALSE(durin::remove_person(h, ann, ann, t + 3)); // cannot remove self
-    CHECK_FALSE(durin::remove_person(h, pat, pat, t + 3));
+    CHECK_FALSE(durin::remove_person(h, pat, false, t + 3));
 
     h.exec("INSERT INTO auth_passkeys (credential_id, user_id, public_key, sign_count, backup_eligible, backup_state, label, created_at, last_used_at)"
            " VALUES (?, ?, ?, 0, 0, 0, ?, ?, ?)",
@@ -352,7 +351,7 @@ TEST_CASE("owners are counted, listed first, and cannot be removed; anyone else 
     const auto pat_code = durin::mint_code(h, pat_in.session_id, "a.example.test", durin::hash("n"), s, t + 3);
     const auto pat_inv = durin::mint_invite(h, pat, s, t + 3);
 
-    CHECK(durin::remove_person(h, pat, ann, t + 4));
+    CHECK(durin::remove_person(h, pat, true, t + 4));
     CHECK(durin::owner_count(h) == 1);
     CHECK_FALSE(durin::id_of(h, "pat").has_value());
     CHECK_FALSE(durin::check(h, pat_in.token, "auth.example.test", s, t + 5));
@@ -360,7 +359,7 @@ TEST_CASE("owners are counted, listed first, and cannot be removed; anyone else 
     CHECK_FALSE(durin::invite_ok(h, pat_inv, t + 5));
     CHECK(h.template scalar<long long>("SELECT COUNT(*) FROM auth_passkeys WHERE user_id = ?", pat).value_or(-1) == 0);
     CHECK(h.template scalar<long long>("SELECT COUNT(*) FROM durin_codes").value_or(-1) == 0);
-    CHECK_FALSE(durin::remove_person(h, ann, {}, t + 6)); // ann is the last owner again
+    CHECK_FALSE(durin::remove_person(h, ann, true, t + 6)); // ann is the last owner again
 }
 
 TEST_CASE("forward auth: sign-in redirect, 401 for nginx, the user header, and nothing for other hosts") {

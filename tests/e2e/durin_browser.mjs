@@ -205,7 +205,7 @@ try {
   check(!(await ev(`[...document.querySelectorAll("#owner-panel .row")].some((r) => r.textContent.includes("owner") && r.querySelector("button"))`)),
     "the owner's own row has no Remove button");
 
-  // 9b. A second owner can be removed by the first owner, but cannot remove themselves
+  // 9b. A second owner cannot be removed from the web UI
   if (OWNER_CMD) {
     const owner2Link = execFileSync("sh", ["-c", OWNER_CMD], { encoding: "utf8" }).trim();
     await gcdp("Network.clearBrowserCookies");
@@ -215,19 +215,13 @@ try {
     await gev(`document.querySelector("[data-durin=join]").click()`);
     check(await guntil(`document.querySelector("h1")?.textContent === "Signed in as Owner2"`, "owner2 signed in"), "a second owner link makes a second owner");
     check(await gev(`!!document.getElementById("owner-panel")`), "second owner sees the owner panel");
-    check(!(await gev(`[...document.querySelectorAll("#owner-panel .row")].find((r) => r.textContent.includes("Owner2"))?.querySelector("button")`)),
-      "second owner's own row has no Remove button");
+    check(!(await gev(`[...document.querySelectorAll("#owner-panel .row")].some((r) => r.textContent.includes("owner") && r.querySelector("button"))`)),
+      "no owner row has a Remove button for second owner");
 
     await goto(`https://${AUTH}/`);
-    check(await ev(`!![...document.querySelectorAll("#owner-panel .row")].find((r) => r.textContent.includes("Owner2"))?.querySelector("button")`),
-      "first owner sees a Remove button on second owner");
-    await ev(`window.confirm = () => true`);
-    await ev(`[...document.querySelectorAll("#owner-panel .row")].find((r) => r.textContent.includes("Owner2")).querySelector("button").click()`);
-    check(await until(`!document.getElementById("owner-panel").textContent.includes("Owner2")`, "owner2 gone"), "first owner removes second owner");
+    check(await ev(`document.getElementById("owner-panel").textContent.includes("Owner2")`), "first owner sees second owner");
     check(!(await ev(`[...document.querySelectorAll("#owner-panel .row")].some((r) => r.textContent.includes("owner") && r.querySelector("button"))`)),
-      "last remaining owner has no Remove button");
-    await ggoto(`https://${AUTH}/`);
-    check(await guntil(`!!document.querySelector("[data-durin=signin]")`, "owner2 signed out"), "removed owner's session is ended");
+      "no owner row has a Remove button for first owner");
   }
   await send("Target.disposeBrowserContext", { browserContextId });
   // 10. A signed-in user adds a second passkey (a fresh authenticator: the first one already holds one)
