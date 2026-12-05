@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -64,9 +65,10 @@ inline auto settings() -> const Settings& {
         };
         auto number = [](const char* name, long long& out) {
             if (const char* v = std::getenv(name); v != nullptr) {
-                char* end = nullptr;
-                const long long n = std::strtoll(v, &end, 10);
-                if (end != v && *end == '\0' && n > 0) out = n;
+                const std::string_view sv(v);
+                long long n = 0;
+                const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), n);
+                if (ec == std::errc{} && ptr == sv.data() + sv.size() && n > 0) out = n;
             }
         };
         text("DURIN_AUTH_HOST", c.auth_host);
@@ -105,7 +107,7 @@ inline auto lower(std::string_view s) -> std::string {
 
 inline auto strip_port(std::string h) -> std::string {
     if (const auto comma = h.find(','); comma != std::string::npos) h.resize(comma);
-    if (const auto colon = h.rfind(':'); colon != std::string::npos && h.find(']') == std::string::npos) h.resize(colon);
+    if (const auto colon = h.rfind(':'); colon != std::string::npos && !h.contains(']')) h.resize(colon);
     return lower(h);
 }
 
