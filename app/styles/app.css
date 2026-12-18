@@ -27,6 +27,7 @@ body { font-family: var(--font); font-size: 15px; line-height: 1.45; color: var(
 
 .check { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: .9rem; }
 .setup { display: flex; flex-direction: column; gap: 10px; border-top: 1px solid var(--border); padding-top: 12px; }
+.setup[hidden] { display: none; }
 .field { display: flex; flex-direction: column; gap: 4px; font-size: .85rem; color: var(--muted); }
 .link-box { font: inherit; font-size: .85rem; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); width: 100%; }
 .field input { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }

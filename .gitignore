@@ -6,3 +6,4 @@ build.log
 data/
 .env.local
 *.log
+.env*
