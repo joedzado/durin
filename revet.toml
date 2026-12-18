@@ -14,4 +14,6 @@ level = "info"  # Options: debug, info, warn, error
 [resources.main_db]
 type = "sqlite"
 path = "data/durin.db"
-pool_size = 4
+# One connection per request thread on a common 8-core machine: with fewer, forward-auth requests
+# wait for a connection instead of reading side by side.
+pool_size = 8

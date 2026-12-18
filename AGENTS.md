@@ -6,6 +6,7 @@ Passkey gate for a family of hosts (Revet, C++23). A reverse proxy's forward aut
 - `./install.sh <host> <proxy>` does everything on a new machine; with no arguments it rebuilds and restarts. It prints the matching `## <Proxy>` section of `docs/proxies.md`, replacing `example.com`, `auth.example.com` and `3130`, so recipes keep those placeholders.
 - By hand: `revet build` (Revet `main`), then `./durin`. `./durin owner` prints an owner link. Settings: `.env.local`.
 - Unit tests: `ctest --test-dir build`. A rule change needs a test.
+- Forward auth and the auth host's pages read sessions, owner flags and host lists from memory while SQLite's WAL header in `-shm` is unchanged (`SessionCache` in `src/durin.hpp`). Any commit ends every cached answer; a connection inside a transaction never uses it. Keep new per-request reads behind it or on a read handle.
 - Browser test, through a real proxy on an empty database: see the top of `tests/e2e/durin_browser.mjs`.
 - A new setting, step or file in the install is a cost to every user: avoid it.
 
@@ -38,6 +39,8 @@ Passkey gate for a family of hosts (Revet, C++23). A reverse proxy's forward aut
 | `app/routes/logout.cpp`, `passkeys*.cpp` | Sign out, passkey list and removal |
 | `app/components/ui.cpp`, `app/scripts/durin.js` | Pages; passkey ceremonies in the browser (no libraries) |
 | `tests/test_durin.cpp` | Unit tests for `src/durin.hpp` on a throwaway SQLite database |
+| `tests/test_session_cache.cpp`, `test_schema.cpp`, `test_fast_paths.cpp` | The in-memory session cache (any commit, from any process, ends it), schema upgrades, fast helpers vs the plain way |
+| `tests/bench_durin.cpp`, `tests/golden/` | Benchmarks per operation (`build/bench_durin bench_<name>`) and a route-by-route golden transcript (`build/bench_durin`; `DURIN_GOLDEN_WRITE=1` rewrites it) |
 | `tests/e2e/durin_browser.mjs` | Headless Chromium + virtual authenticator through a real proxy |
 | `src/main.cpp` | Serve, or `owner` |
 | `docs/proxies.md` | Caddy, Traefik, nginx, Envoy and HAProxy recipes |

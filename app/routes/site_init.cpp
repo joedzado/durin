@@ -33,8 +33,8 @@ void site_init() {
     // in X-Forwarded-Host and X-Forwarded-Uri, which Envoy fills in (see docs/proxies.md).
     web::on_error(web::status::not_found, [](const web::Request& req) -> web::Response {
         if (req.path.path.starts_with("/.durin/verify/")) {
-            auto h = resources::main_db<db::Write>();
-            return durin::verify(h, req, true);
+            return durin::forward_auth(
+                req, true, [] { return resources::main_db<db::Read>(); }, [] { return resources::main_db<db::Write>(); });
         }
         auto resp = web::to_response(std::string("404 Not Found"));
         resp.status = web::status::not_found;

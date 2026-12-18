@@ -18,19 +18,33 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <charconv>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
-#include <ranges>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <sodium.h>
 
 #include <revet/auth/users.hpp>
 #include <revet/crypto.hpp>
+#include <revet/db/sqlite.hpp>
 #include <revet/sanitize.hpp>
 #include <revet/web.hpp>
 #include <revet/webauthn.hpp>
@@ -99,26 +113,48 @@ inline auto settings() -> const Settings& {
 
 // ── hosts and return addresses ───────────────────────────────────────────────
 
+// ASCII only, as host names and account names are; std::tolower asks the C locale per byte.
 inline auto lower(std::string_view s) -> std::string {
     std::string out(s);
-    std::ranges::transform(out, out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    }
     return out;
 }
 
-inline auto strip_port(std::string h) -> std::string {
-    if (const auto comma = h.find(','); comma != std::string::npos) h.resize(comma);
-    if (const auto colon = h.rfind(':'); colon != std::string::npos && !h.contains(']')) h.resize(colon);
+// Equal, in time that depends only on the length. Eight bytes at a time.
+inline auto same_secret(std::string_view a, std::string_view b) -> bool {
+    if (a.size() != b.size()) return false;
+    std::uint64_t diff = 0;
+    while (a.size() >= 8) {
+        std::uint64_t x = 0;
+        std::uint64_t y = 0;
+        std::memcpy(&x, a.data(), 8);
+        std::memcpy(&y, b.data(), 8);
+        diff |= x ^ y;
+        a.remove_prefix(8);
+        b.remove_prefix(8);
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<std::uint64_t>(static_cast<unsigned char>(a.at(i)) ^ static_cast<unsigned char>(b.at(i)));
+    }
+    return diff == 0;
+}
+
+inline auto strip_port(std::string_view h) -> std::string {
+    if (const auto comma = h.find(','); comma != std::string_view::npos) h = h.substr(0, comma);
+    if (const auto colon = h.rfind(':'); colon != std::string_view::npos && !h.contains(']')) h = h.substr(0, colon);
     return lower(h);
 }
 
 // The host the browser asked for, without a port. Proxies pass Host through (docs/proxies.md).
 inline auto request_host(const web::Request& req) -> std::string {
-    return strip_port(req.headers.get("host"));
+    return strip_port(req.headers.get_view("host"));
 }
 
 struct Original {
     std::string host; // without a port
-    std::string path; // path and query as sent; callers check it with is_local_path
+    std::string_view path; // path and query as sent, in the request's headers; check it with is_local_path
 };
 
 // The browser's request that a forward-auth request asks about. Each endpoint reads only its own headers,
@@ -127,20 +163,20 @@ struct Original {
 
 // /.durin/verify (Caddy, Traefik, Envoy): X-Forwarded-Host and X-Forwarded-Uri.
 inline auto original_forwarded(const web::Request& req) -> Original {
-    const auto h = req.headers.get("x-forwarded-host");
-    return {h.empty() ? request_host(req) : strip_port(h), req.headers.get("x-forwarded-uri")};
+    const auto h = req.headers.get_view("x-forwarded-host");
+    return {.host = h.empty() ? request_host(req) : strip_port(h), .path = req.headers.get_view("x-forwarded-uri")};
 }
 
 // /.durin/auth-request (nginx, HAProxy): X-Original-URL: <scheme>://<host><path>. Anything else: no host.
 inline auto original_url(const web::Request& req) -> Original {
-    const std::string url = req.headers.get("x-original-url");
+    const auto url = req.headers.get_view("x-original-url");
     const auto sep = url.find("://");
-    if (sep == std::string::npos) return {};
-    const auto rest = std::string_view(url).substr(sep + 3);
+    if (sep == std::string_view::npos) return {};
+    const auto rest = url.substr(sep + 3);
     const auto slash = rest.find('/');
     const auto authority = rest.substr(0, slash);
     if (authority.contains('@')) return {};
-    return {strip_port(std::string(authority)), slash == std::string_view::npos ? "/" : std::string(rest.substr(slash))};
+    return {.host = strip_port(authority), .path = slash == std::string_view::npos ? std::string_view("/") : rest.substr(slash)};
 }
 
 // DNS labels: letters, digits and dashes, no empty label, no leading dash.
@@ -149,10 +185,15 @@ inline auto is_dns_name(std::string_view n) -> bool {
     return std::ranges::all_of(n, [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.'; });
 }
 
+// Whether `host` is <something>.<domain>.
+inline auto under(std::string_view host, std::string_view domain) -> bool {
+    return host.size() > domain.size() + 1 && host.ends_with(domain) && host.at(host.size() - domain.size() - 1) == '.';
+}
+
 // <label>(.<label>)*.<domain> for one of the domains, and not the auth host.
 inline auto is_app_host(std::string_view host, const Settings& s = settings()) -> bool {
     if (host == s.auth_host || !is_dns_name(host)) return false;
-    return std::ranges::any_of(s.domains, [&](const std::string& d) { return host.size() > d.size() + 1 && host.ends_with("." + d); });
+    return std::ranges::any_of(s.domains, [&](const std::string& d) { return under(host, d); });
 }
 
 // /.durin/ask. The auth host always. With DURIN_CERT_HOSTS, only those app hosts. Otherwise any app host
@@ -165,7 +206,7 @@ inline auto ask_allowed(std::string_view domain, const Settings& s = settings())
         return std::ranges::find(s.cert_hosts, std::string(domain)) != s.cert_hosts.end();
     }
     return std::ranges::any_of(s.domains, [&](const std::string& d) {
-        return !d.contains('.') && domain.size() > d.size() + 1 && domain.ends_with("." + d);
+        return !d.contains('.') && under(domain, d);
     });
 }
 
@@ -270,15 +311,17 @@ void create_schema(H& h) {
            " revoked_at BIGINT)");
     h.exec("CREATE INDEX IF NOT EXISTS durin_sessions_parent ON durin_sessions (parent_id)");
     h.exec("CREATE INDEX IF NOT EXISTS durin_sessions_user ON durin_sessions (user_id)");
+    // Codes live a minute, so an older table is simply replaced. WITHOUT ROWID: the code's hash is the
+    // only key, so a minted or spent code writes one b-tree, not a table and its key index.
+    if (h.template scalar<long long>("SELECT COUNT(*) FROM sqlite_schema WHERE name = 'durin_codes' AND sql LIKE '%WITHOUT ROWID%'").value_or(0) == 0) {
+        h.exec("DROP TABLE IF EXISTS durin_codes");
+    }
     h.exec("CREATE TABLE IF NOT EXISTS durin_codes ("
            " code_hash TEXT PRIMARY KEY,"
            " parent_id TEXT NOT NULL REFERENCES durin_sessions(id) ON DELETE CASCADE,"
            " host TEXT NOT NULL,"
            " nonce_hash TEXT NOT NULL DEFAULT '',"
-           " expires_at BIGINT NOT NULL)");
-    if (h.template scalar<long long>("SELECT COUNT(*) FROM pragma_table_info('durin_codes') WHERE name = 'nonce_hash'").value_or(0) == 0) {
-        h.exec("ALTER TABLE durin_codes ADD COLUMN nonce_hash TEXT NOT NULL DEFAULT ''");
-    }
+           " expires_at BIGINT NOT NULL) WITHOUT ROWID");
 }
 
 // ── users ────────────────────────────────────────────────────────────────────
@@ -348,11 +391,24 @@ struct Started {
     std::string session_id;
 };
 
+// Whether to clear out rows that ended over a day ago: at most once an hour. They are dead weight, not
+// live sessions, so nothing reads them; the sweep reads both tables end to end, which is too much to
+// pay on every sign-in.
+inline auto sweep_due(long long t) -> bool {
+    static std::atomic<long long> last{0};
+    constexpr long long every = 3600;
+    auto prev = last.load(std::memory_order_relaxed);
+    if (t >= prev && t - prev < every) return false;
+    return last.compare_exchange_strong(prev, t, std::memory_order_relaxed);
+}
+
 // A sign-in at the auth host, after a passkey check.
 template<typename H>
 auto sign_in(H& h, std::string_view user_id, bool remember, const Settings& s = settings(), long long t = now()) -> Started {
-    h.exec("DELETE FROM durin_sessions WHERE expires_at < ? OR revoked_at < ?", t - 86400, t - 86400);
-    h.exec("DELETE FROM durin_codes WHERE expires_at < ?", t);
+    if (sweep_due(t)) {
+        h.exec("DELETE FROM durin_sessions WHERE expires_at < ? OR revoked_at < ?", t - 86400, t - 86400);
+        h.exec("DELETE FROM durin_codes WHERE expires_at < ?", t);
+    }
     const auto id = random_id();
     const auto token = random_token();
     const long long expires = t + (remember ? s.remember_seconds : s.max_seconds);
@@ -362,25 +418,272 @@ auto sign_in(H& h, std::string_view user_id, bool remember, const Settings& s = 
     return {token, id};
 }
 
-// The session a cookie names, if it is for this host and its sign-in is still live. Keeps the
-// sign-in's idle clock running.
+// What a cookie names, read without writing: the session, and whether its sign-in's idle clock is due
+// a write (touch).
+struct Seen {
+    Who who;
+    bool touch_due = false;
+};
+
+// What the database says about one cookie's session and its sign-in.
+struct SessionRow {
+    std::string sid;
+    std::string user_id;
+    std::string host;
+    std::string parent;
+    std::string name;
+    long long remember = 0;
+    long long last_seen = 0;
+    long long expires = 0;
+    long long s_expires = 0;
+    bool revoked = false; // the session or its sign-in
+};
+
+template<typename H>
+auto session_row(H& h, const std::string& token_hash) -> std::optional<SessionRow> {
+    // One statement: each is its own read transaction, and taking and dropping SQLite's shared lock is
+    // most of the cost of a point read.
+    auto rows = h.template query_as<std::string, std::string, std::string, std::string, long long, long long, long long,
+                                    std::optional<long long>, std::optional<long long>, long long, std::string>(
+        "SELECT s.id, s.user_id, s.host, p.id, p.remember, p.last_seen_at, p.expires_at, p.revoked_at, s.revoked_at, s.expires_at,"
+        " COALESCE(u.name, '')"
+        " FROM durin_sessions s JOIN durin_sessions p ON p.id = COALESCE(s.parent_id, s.id)"
+        " LEFT JOIN durin_users u ON u.user_id = s.user_id"
+        " WHERE s.token_hash = ? AND p.parent_id IS NULL",
+        token_hash);
+    if (rows.empty()) return std::nullopt;
+    auto& [sid, user_id, row_host, parent, remember, last_seen, expires, p_revoked, s_revoked, s_expires, name] = rows.front();
+    return SessionRow{.sid = std::move(sid),
+                      .user_id = std::move(user_id),
+                      .host = std::move(row_host),
+                      .parent = std::move(parent),
+                      .name = std::move(name),
+                      .remember = remember,
+                      .last_seen = last_seen,
+                      .expires = expires,
+                      .s_expires = s_expires,
+                      .revoked = p_revoked.has_value() || s_revoked.has_value()};
+}
+
+// Whether a session row lets its cookie in at `host` at time `t`.
+inline auto admits(const SessionRow& r, std::string_view host, const Settings& s, long long t) -> bool {
+    if (r.host != host || r.revoked || t >= r.expires || t >= r.s_expires) return false;
+    return r.remember != 0 || t - r.last_seen < s.idle_seconds;
+}
+
+inline auto judge(const SessionRow& r, std::string_view host, const Settings& s, long long t) -> std::optional<Seen> {
+    if (!admits(r, host, s, t)) return std::nullopt;
+    return Seen{.who = Who{.user_id = r.user_id, .name = r.name, .session_id = r.sid, .parent_id = r.parent, .remember = r.remember != 0},
+                .touch_due = t - r.last_seen >= s.touch_seconds};
+}
+
+inline auto token_ok(std::string_view token) -> bool {
+    return !token.empty() && token.size() <= 128;
+}
+
+struct HostSession {
+    std::string host;
+    long long created_at = 0;
+};
+
+// Session rows kept in memory for forward auth, which asks about the same few cookies on every
+// request. An entry is good only while the database is unchanged since it was read. SQLite's
+// write-ahead log keeps a header in shared memory (the -shm file, mapped by every connection of every
+// process): each commit appends frames and rewrites it, so its first copy (48 bytes: frame count,
+// salts, checksums) stands for "unchanged" (https://sqlite.org/walformat.html). Reading it is a memory
+// load, against a read transaction (two lock calls on that file) and a query. The stamp is taken
+// before the row is read, so a commit in between only makes the entry stale sooner. If the file
+// cannot be mapped, nothing is cached.
+class SessionCache {
+public:
+    using Stamp = std::array<std::uint64_t, 6>; // the header's first copy: 48 bytes
+
+    SessionCache() = default;
+    SessionCache(const SessionCache&) = delete;
+    SessionCache(SessionCache&&) = delete;
+    auto operator=(const SessionCache&) -> SessionCache& = delete;
+    auto operator=(SessionCache&&) -> SessionCache& = delete;
+    ~SessionCache() {
+        if (void* m = map_.load(std::memory_order_acquire); m != nullptr) ::munmap(m, k_map);
+    }
+
+    // The database's file; maps its -shm once. A cache serves one database only.
+    void watch(const std::string& db_path) {
+        std::call_once(once_, [&] {
+            db_ = db_path;
+            const int fd = ::open((db_path + "-shm").c_str(), O_RDONLY | O_CLOEXEC); // NOLINT(*-vararg): POSIX open
+            if (fd < 0) return;
+            struct stat st {};
+            if (::fstat(fd, &st) == 0 && std::cmp_greater_equal(st.st_size, k_map)) {
+                void* m = ::mmap(nullptr, k_map, PROT_READ, MAP_SHARED, fd, 0); // NOLINT(misc-const-correctness): munmap takes void*
+                if (m != MAP_FAILED) map_.store(m, std::memory_order_release);
+            }
+            ::close(fd);
+        });
+    }
+
+    // Whether rows read on connection `c` may be kept here: it is the database this cache watches, and
+    // no transaction is open on it.
+    [[nodiscard]] auto serves(sqlite3* c) -> bool {
+        // Inside a transaction the connection may see its own writes, which the header does not show yet.
+        if (sqlite3_get_autocommit(c) == 0) return false;
+        const char* f = sqlite3_db_filename(c, "main");
+        if (f == nullptr || *f == '\0') return false;
+        watch(f);
+        return map_.load(std::memory_order_acquire) != nullptr && db_ == f;
+    }
+
+    [[nodiscard]] auto stamp() const -> std::optional<Stamp> {
+        const void* m = map_.load(std::memory_order_acquire);
+        if (m == nullptr) return std::nullopt;
+        // Another process writes these words: read each once, whole (the mapping is page aligned).
+        const std::span words(static_cast<const std::uint64_t*>(m), std::tuple_size_v<Stamp>);
+        Stamp out{};
+        std::ranges::transform(words, out.begin(), [](const std::uint64_t& w) { return __atomic_load_n(&w, __ATOMIC_RELAXED); });
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return out;
+    }
+
+    using Row = std::shared_ptr<const SessionRow>; // nullptr: no such session
+
+    // What a cookie named while the database was at `at`; std::nullopt if not known. Found by a keyed
+    // hash of the cookie and confirmed by a constant-time compare, so a hit costs no SHA-256.
+    [[nodiscard]] auto get(std::string_view token, const Stamp& at) -> std::optional<Row> {
+        const auto key = key_of(token);
+        auto& sh = shard(key);
+        const std::scoped_lock lock(sh.mu);
+        const auto it = sh.rows.find(key);
+        if (it == sh.rows.end() || it->second.at != at || !same_secret(it->second.token, token)) {
+            return std::nullopt;
+        }
+        return it->second.row;
+    }
+
+    void put(std::string_view token, const Stamp& at, Row row) {
+        const auto key = key_of(token);
+        auto& sh = shard(key);
+        const std::scoped_lock lock(sh.mu);
+        if (sh.rows.size() >= k_per_shard) sh.rows.clear(); // bounded: random cookies cannot grow it
+        sh.rows.insert_or_assign(key, Entry{.at = at, .token = std::string(token), .row = std::move(row)});
+    }
+
+    // Other answers kept under the same rule, by a key that is not secret (a user or sign-in id).
+    template<typename V>
+    class Memo {
+    public:
+        [[nodiscard]] auto get(std::string_view key, const Stamp& at) -> std::optional<V> {
+            const std::scoped_lock lock(mu_);
+            const auto it = map_.find(key);
+            if (it == map_.end() || it->second.first != at) return std::nullopt;
+            return it->second.second;
+        }
+        void put(std::string_view key, const Stamp& at, V value) {
+            const std::scoped_lock lock(mu_);
+            if (map_.size() >= 4096) map_.clear();
+            map_.insert_or_assign(std::string(key), std::pair{at, std::move(value)});
+        }
+
+    private:
+        struct Hash {
+            using is_transparent = void;
+            auto operator()(std::string_view k) const noexcept -> std::size_t { return std::hash<std::string_view>{}(k); }
+        };
+        std::mutex mu_;
+        std::unordered_map<std::string, std::pair<Stamp, V>, Hash, std::equal_to<>> map_;
+    };
+    auto owners() -> Memo<bool>& {
+        return owners_;
+    }
+    auto hosts() -> Memo<std::vector<HostSession>>& {
+        return hosts_;
+    }
+
+private:
+    Memo<bool> owners_;
+    Memo<std::vector<HostSession>> hosts_;
+    using Key = std::array<std::uint64_t, 2>;
+    struct KeyHash {
+        auto operator()(const Key& k) const noexcept -> std::size_t { return static_cast<std::size_t>(std::get<0>(k)); }
+    };
+    struct Entry {
+        Stamp at{};
+        std::string token;
+        Row row;
+    };
+    static constexpr std::size_t k_shards = 256; // 8 request threads rarely meet on one lock
+    static constexpr std::size_t k_per_shard = 64; // 16k entries in all
+    struct Shard {
+        std::mutex mu;
+        std::unordered_map<Key, Entry, KeyHash> rows;
+    };
+    auto key_of(std::string_view token) const -> Key {
+        Key k{};
+        crypto_shorthash_siphashx24(reinterpret_cast<unsigned char*>(k.data()), reinterpret_cast<const unsigned char*>(token.data()),
+                                    token.size(), secret_.data());
+        return k;
+    }
+    auto shard(const Key& k) -> Shard& {
+        return shards_.at(std::get<1>(k) % k_shards);
+    }
+    static auto make_secret() -> std::array<unsigned char, crypto_shorthash_siphashx24_KEYBYTES> {
+        web::crypto::init();
+        std::array<unsigned char, crypto_shorthash_siphashx24_KEYBYTES> k{};
+        randombytes_buf(k.data(), k.size());
+        return k;
+    }
+    static constexpr std::size_t k_map = 4096; // the -shm file's first page holds the header
+    std::once_flag once_;
+    std::string db_;
+    std::atomic<void*> map_{nullptr}; // set once by watch(), read by every request
+    std::array<unsigned char, crypto_shorthash_siphashx24_KEYBYTES> secret_ = make_secret();
+    std::array<Shard, k_shards> shards_{};
+};
+
+inline auto session_cache() -> SessionCache& {
+    static SessionCache c;
+    return c;
+}
+
+// The row a cookie names, from `cache` while the database is unchanged, else from `h`.
+template<typename H>
+auto cached_row(H& h, std::string_view token, SessionCache& cache = session_cache()) -> SessionCache::Row {
+    const bool kept = cache.serves(h.native());
+    const auto before = kept ? cache.stamp() : std::nullopt;
+    if (auto known = before ? cache.get(token, *before) : std::nullopt) return std::move(*known);
+    SessionCache::Row row;
+    if (auto found = session_row(h, hash(token))) row = std::make_shared<const SessionRow>(std::move(*found));
+    if (before) cache.put(token, *before, row);
+    return row;
+}
+
+// An answer from `memo` while the database is unchanged, else `load()` on `h`.
+template<typename V, typename H, typename Load>
+auto remembered(H& h, SessionCache::Memo<V>& memo, std::string_view key, const Load& load, SessionCache& cache = session_cache()) -> V {
+    const auto before = cache.serves(h.native()) ? cache.stamp() : std::nullopt;
+    if (before) {
+        if (auto known = memo.get(key, *before)) return std::move(*known);
+    }
+    V value = load();
+    if (before) memo.put(key, *before, value);
+    return value;
+}
+
+// Keep a sign-in's idle clock running.
+template<typename H>
+auto touch(H& h, std::string_view parent_id, long long t = now()) -> void {
+    h.exec("UPDATE durin_sessions SET last_seen_at = ? WHERE id = ?", t, std::string(parent_id));
+}
+
+// look, then touch when due, on one write handle.
 template<typename H>
 auto check(H& h, std::string_view token, std::string_view host, const Settings& s = settings(), long long t = now()) -> std::optional<Who> {
-    if (token.empty() || token.size() > 128) return std::nullopt;
-    const auto rows = h.template query_as<std::string, std::string, std::string, std::string, long long, long long, long long,
-                                          std::optional<long long>, std::optional<long long>, long long>(
-        "SELECT s.id, s.user_id, s.host, p.id, p.remember, p.last_seen_at, p.expires_at, p.revoked_at, s.revoked_at, s.expires_at"
-        " FROM durin_sessions s JOIN durin_sessions p ON p.id = COALESCE(s.parent_id, s.id)"
-        " WHERE s.token_hash = ? AND p.parent_id IS NULL",
-        hash(token));
-    if (rows.empty()) return std::nullopt;
-    const auto& [sid, user_id, row_host, parent, remember, last_seen, expires, p_revoked, s_revoked, s_expires] = rows.front();
-    if (row_host != host || p_revoked || s_revoked || t >= expires || t >= s_expires) return std::nullopt;
-    if (remember == 0 && t - last_seen >= s.idle_seconds) return std::nullopt;
-    if (t - last_seen >= s.touch_seconds) {
-        h.exec("UPDATE durin_sessions SET last_seen_at = ? WHERE id = ?", t, parent);
-    }
-    return Who{user_id, name_of(h, user_id), sid, parent, remember != 0};
+    if (!token_ok(token)) return std::nullopt;
+    const auto row = cached_row(h, token);
+    if (!row) return std::nullopt;
+    auto seen = judge(*row, host, s, t);
+    if (!seen) return std::nullopt;
+    if (seen->touch_due) touch(h, seen->who.parent_id, t);
+    return std::move(seen->who);
 }
 
 // The nonce hash a sign-in carries from the app host to the auth host: 64 lower-case hex digits.
@@ -454,21 +757,18 @@ auto sign_out_everywhere(H& h, std::string_view user_id, long long t = now()) ->
     h.exec("DELETE FROM durin_codes WHERE parent_id IN (SELECT id FROM durin_sessions WHERE user_id = ?)", std::string(user_id));
 }
 
-struct HostSession {
-    std::string host;
-    long long created_at = 0;
-};
-
 // The app hosts this sign-in has opened, newest first.
 template<typename H>
 auto hosts_of(H& h, std::string_view parent_id) -> std::vector<HostSession> {
-    std::vector<HostSession> out;
-    for (auto& [host, created] : h.template query_as<std::string, long long>(
-             "SELECT host, MAX(created_at) FROM durin_sessions WHERE parent_id = ? AND revoked_at IS NULL GROUP BY host ORDER BY 2 DESC",
-             std::string(parent_id))) {
-        out.push_back({std::move(host), created});
-    }
-    return out;
+    return remembered(h, session_cache().hosts(), parent_id, [&] {
+        std::vector<HostSession> out;
+        for (auto& [host, created] : h.template query_as<std::string, long long>(
+                 "SELECT host, MAX(created_at) FROM durin_sessions WHERE parent_id = ? AND revoked_at IS NULL GROUP BY host ORDER BY 2 DESC",
+                 std::string(parent_id))) {
+            out.push_back({std::move(host), created});
+        }
+        return out;
+    });
 }
 
 // ── owners, people and invites ───────────────────────────────────────────────
@@ -477,7 +777,9 @@ auto hosts_of(H& h, std::string_view parent_id) -> std::vector<HostSession> {
 
 template<typename H>
 auto is_owner(H& h, std::string_view user_id) -> bool {
-    return h.template scalar<long long>("SELECT owner FROM durin_users WHERE user_id = ?", std::string(user_id)).value_or(0) != 0;
+    return remembered(h, session_cache().owners(), user_id, [&] {
+        return h.template scalar<long long>("SELECT owner FROM durin_users WHERE user_id = ?", std::string(user_id)).value_or(0) != 0;
+    });
 }
 
 struct Person {
@@ -645,29 +947,72 @@ inline auto invite_url(std::string_view code) -> std::string {
 // Where a visitor with no session goes first: the app host's own /.durin/start, which plants a nonce
 // cookie and then sends the browser on to sign in. `path` is the path and query they asked for.
 inline auto start_url(std::string_view host, std::string_view path) -> std::string {
-    return "https://" + std::string(host) + "/.durin/start?rd=" + sanitize::url_encode(std::string(path));
+    constexpr std::string_view scheme = "https://";
+    constexpr std::string_view start = "/.durin/start?rd=";
+    const auto rd = sanitize::url_encode(path);
+    std::string out;
+    out.reserve(scheme.size() + host.size() + start.size() + rd.size());
+    out.append(scheme).append(host).append(start).append(rd);
+    return out;
 }
 
 // Forward auth. A live session cookie for the original host: 200 with the user header. Otherwise the
 // start address (carrying the original path, so sign-in can come back to it), as a 302 or, for
 // proxies that only take 2xx/401/403 (nginx auth_request), as a 401 carrying Location.
-template<typename H>
-auto verify(H& h, const web::Request& req, bool redirect) -> web::Response {
+// `session` answers who a cookie names at a host.
+template<typename Session>
+auto answer(const web::Request& req, bool redirect, const Session& session) -> web::Response {
     const auto o = redirect ? original_forwarded(req) : original_url(req);
     if (!is_app_host(o.host)) {
         return web::Response{.body = "not a gated host", .content_type = "text/plain", .status = web::status::forbidden};
     }
-    if (const auto who = check(h, req.cookies.get(cookie_name), o.host)) {
+    if (std::optional<std::string> name = session(req.cookies.get_view(cookie_name), o.host)) {
         web::Response ok{.body = "", .content_type = "text/plain"};
-        ok.headers.data[settings().user_header] = who->name;
+        ok.headers.data[settings().user_header] = std::move(*name);
         return ok;
     }
-    const auto path = is_local_path(o.path) ? o.path : std::string("/");
-    const auto to = start_url(o.host, path);
+    const auto to = start_url(o.host, is_local_path(o.path) ? o.path : std::string_view("/"));
     if (redirect) return web::redirect(to, web::status::found);
     web::Response no{.body = "sign in", .content_type = "text/plain", .status = web::status::unauthorized};
     no.headers.data["Location"] = to;
     return no;
+}
+
+// On one write handle.
+template<typename H>
+auto verify(H& h, const web::Request& req, bool redirect) -> web::Response {
+    return answer(req, redirect, [&](std::string_view token, const std::string& host) -> std::optional<std::string> {
+        auto who = check(h, token, host);
+        if (!who) return std::nullopt;
+        return std::move(who->name);
+    });
+}
+
+
+// For the routes: `reader()` and `writer()` hand out a read and a write handle on the database
+// `cache` serves. The session is read on a read handle, so forward-auth requests run side by side;
+// the one writer is taken only when the sign-in's idle clock is due a write, after the read handle
+// is back in the pool (never hold both).
+template<typename Reader, typename Writer>
+auto forward_auth(const web::Request& req, bool redirect, const Reader& reader, const Writer& writer, SessionCache& cache = session_cache())
+    -> web::Response {
+    return answer(req, redirect, [&](std::string_view token, const std::string& host) -> std::optional<std::string> {
+        if (!token_ok(token)) return std::nullopt;
+        const long long t = now();
+        SessionCache::Row row;
+        if (auto known = [&] { const auto at = cache.stamp(); return at ? cache.get(token, *at) : std::nullopt; }()) {
+            row = std::move(*known);
+        } else {
+            auto h = reader();
+            row = cached_row(h, token, cache);
+        }
+        if (!row || !admits(*row, host, settings(), t)) return std::nullopt;
+        if (t - row->last_seen >= settings().touch_seconds) {
+            auto w = writer();
+            touch(w, row->parent, t);
+        }
+        return row->name;
+    });
 }
 
 } // namespace durin
