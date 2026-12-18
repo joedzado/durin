@@ -39,7 +39,7 @@ auto main(int argc, char** argv) -> int {
                 std::println(stderr, "durin: no such account: {}", name);
                 return 1;
             }
-            if (!durin::remove_person(h, *uid)) {
+            if (!durin::remove_person(h, *uid, true)) {
                 std::println(stderr, "durin: cannot remove {} (last owner)", name);
                 return 1;
             }
