@@ -20,10 +20,13 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <compare>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <expected>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -32,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -42,9 +46,12 @@
 
 #include <sodium.h>
 
+#include <revet/auth/passkeys.hpp>
 #include <revet/auth/users.hpp>
 #include <revet/crypto.hpp>
 #include <revet/db/sqlite.hpp>
+#include <revet/log.hpp>
+#include <revet/rate_limit.hpp>
 #include <revet/sanitize.hpp>
 #include <revet/web.hpp>
 #include <revet/webauthn.hpp>
@@ -57,6 +64,9 @@ struct Settings {
                                           // DURIN_DOMAINS (comma separated)
     std::vector<std::string> cert_hosts;  // DURIN_CERT_HOSTS: if set, /.durin/ask approves only these app hosts
     std::string user_header = "Remote-User"; // DURIN_USER_HEADER: the header verify answers with the account name
+    // DURIN_APP_NAMES: how the sign-in pages name an app, as `key=Name` pairs, comma separated. A key with a
+    // dot is a whole host; one without is a host's first label (`money=Finance` names money.<any domain>).
+    std::vector<std::pair<std::string, std::string>> app_names;
     long long idle_seconds = 5 * 60;      // DURIN_IDLE_SECONDS: unremembered sign-in ends after this much quiet
     long long max_seconds = 12 * 3600;    // DURIN_MAX_SECONDS: ... and after this long in any case
     long long remember_seconds = 30 * 86400; // DURIN_REMEMBER_SECONDS: "remember me" lasts this long
@@ -70,6 +80,36 @@ inline constexpr std::string_view cookie_name = "__Host-durin";
 // Set on an app host when a sign-in starts there, and required to finish it there: a hand-off code
 // made in someone else's browser does not sign this browser in.
 inline constexpr std::string_view nonce_cookie_name = "__Host-durin-nonce";
+
+// DURIN_APP_NAMES as pairs: "video=Video, money = Finance" is {video, Video}, {money, Finance}. Keys are lower-cased;
+// names are kept as written, inner spaces too. A part without '=', or with an empty side, is skipped.
+inline auto app_names_from(std::string_view text) -> std::vector<std::pair<std::string, std::string>> {
+    auto trim = [](std::string_view t) {
+        while (!t.empty() && std::isspace(static_cast<unsigned char>(t.front())) != 0) {
+            t.remove_prefix(1);
+        }
+        while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back())) != 0) {
+            t.remove_suffix(1);
+        }
+        return t;
+    };
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const auto part : text | std::views::split(',')) {
+        const std::string_view entry{part};
+        const auto eq = entry.find('=');
+        if (eq == std::string_view::npos) {
+            continue;
+        }
+        std::string key(trim(entry.substr(0, eq)));
+        const auto name = trim(entry.substr(eq + 1));
+        if (key.empty() || name.empty()) {
+            continue;
+        }
+        std::ranges::transform(key, key.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        out.emplace_back(std::move(key), std::string(name));
+    }
+    return out;
+}
 
 inline auto settings() -> const Settings& {
     static const Settings s = [] {
@@ -106,6 +146,9 @@ inline auto settings() -> const Settings& {
         number("DURIN_IDLE_SECONDS", c.idle_seconds);
         number("DURIN_MAX_SECONDS", c.max_seconds);
         number("DURIN_REMEMBER_SECONDS", c.remember_seconds);
+        if (const char* v = std::getenv("DURIN_APP_NAMES"); v != nullptr) {
+            c.app_names = app_names_from(v);
+        }
         return c;
     }();
     return s;
@@ -272,7 +315,54 @@ inline auto now() -> long long {
     return web::auth::detail::now();
 }
 
+// An app's key: its host's first label ("video.example.com" and "video.lab" are both "video").
+inline auto app_key(std::string_view host) -> std::string {
+    return lower(host.substr(0, host.find('.')));
+}
+
+// An app key as typed or sent by a form: a DNS label, else empty.
+inline auto clean_app_key(std::string_view key) -> std::string {
+    auto k = lower(key);
+    if (k.empty() || k.size() > 63 || k.front() == '-' || k.back() == '-') return {};
+    for (const char c : k) {
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return {};
+    }
+    return k;
+}
+
 // ── schema ───────────────────────────────────────────────────────────────────
+
+// Which apps each account may use. Owners may use every app and have no rows. Before this table every
+// account could open every app, so it is made with what each one used, which cuts no one off; an account
+// with no app session left (they are cleared a day after they end) gets every app known here. All in one
+// transaction: a first start cut short is done over by the next.
+template<typename H>
+void create_access(H& h, const Settings& s = settings()) {
+    web::auth::detail::Tx<H> tx(h);
+    if (h.template scalar<long long>("SELECT COUNT(*) FROM sqlite_schema WHERE name = 'durin_access'").value_or(0) > 0) return;
+    h.exec("CREATE TABLE durin_access ("
+           " user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,"
+           " app TEXT NOT NULL,"
+           " PRIMARY KEY (user_id, app)) WITHOUT ROWID");
+    const std::string app = "substr(s.host, 1, instr(s.host, '.') - 1)";
+    const std::string sessions = " FROM durin_sessions s WHERE s.parent_id IS NOT NULL AND instr(s.host, '.') > 1";
+    std::vector<std::string> known;
+    for (auto& [key] : h.template query_as<std::string>("SELECT DISTINCT " + app + sessions)) known.push_back(std::move(key));
+    for (const auto& host : s.cert_hosts) {
+        if (host != s.auth_host) known.push_back(app_key(host));
+    }
+    for (const auto& [key, name] : s.app_names) known.push_back(app_key(key));
+    const auto members = h.template query_as<std::string>(
+        "SELECT user_id FROM durin_users u WHERE owner = 0 AND NOT EXISTS (SELECT 1" + sessions + " AND s.user_id = u.user_id)");
+    h.exec("INSERT OR IGNORE INTO durin_access (user_id, app) SELECT s.user_id, " + app + sessions +
+           " AND s.user_id IN (SELECT user_id FROM durin_users WHERE owner = 0)");
+    for (const auto& [id] : members) {
+        for (const auto& key : known) {
+            if (const auto k = clean_app_key(key); !k.empty()) h.exec("INSERT OR IGNORE INTO durin_access (user_id, app) VALUES (?, ?)", id, k);
+        }
+    }
+    tx.commit();
+}
 
 // After web::auth::create_schema and passkeys::create_schema.
 template<typename H>
@@ -322,6 +412,43 @@ void create_schema(H& h) {
            " host TEXT NOT NULL,"
            " nonce_hash TEXT NOT NULL DEFAULT '',"
            " expires_at BIGINT NOT NULL) WITHOUT ROWID");
+    h.exec("CREATE INDEX IF NOT EXISTS durin_codes_expiry ON durin_codes (expires_at)"); // for mint_code
+    // Invites name the apps they let the new account into (comma-separated app keys, see app_key).
+    if (h.template scalar<long long>("SELECT COUNT(*) FROM pragma_table_info('durin_invites') WHERE name = 'apps'").value_or(0) == 0) {
+        h.exec("ALTER TABLE durin_invites ADD COLUMN apps TEXT NOT NULL DEFAULT ''");
+    }
+    create_access(h);
+    // App hosts, for the related origins the auth host lists for passkeys. used: someone has signed in
+    // there; otherwise a signed-out visitor asked for it, which anyone can do with any name.
+    h.exec("CREATE TABLE IF NOT EXISTS durin_app_hosts (host TEXT PRIMARY KEY, first_at BIGINT NOT NULL,"
+           " used SMALLINT NOT NULL DEFAULT 0) WITHOUT ROWID");
+    if (h.template scalar<long long>("SELECT COUNT(*) FROM pragma_table_info('durin_app_hosts') WHERE name = 'used'").value_or(0) == 0) {
+        h.exec("ALTER TABLE durin_app_hosts ADD COLUMN used SMALLINT NOT NULL DEFAULT 0");
+    }
+    h.exec("INSERT INTO durin_app_hosts (host, first_at, used)"
+           " SELECT host, MIN(created_at), 1 FROM durin_sessions WHERE parent_id IS NOT NULL GROUP BY host"
+           " ON CONFLICT (host) DO UPDATE SET used = 1");
+}
+
+// Remember an app host someone has signed in to.
+template<typename H>
+auto note_app_host(H& h, std::string_view host, long long t = now()) -> void {
+    h.exec("INSERT INTO durin_app_hosts (host, first_at, used) VALUES (?, ?, 1) ON CONFLICT (host) DO UPDATE SET used = 1 WHERE used = 0",
+           std::string(host), t);
+}
+
+inline constexpr long long max_unused_hosts = 256;
+
+// Remember an app host a signed-out visitor asked for. Only those asked for last are kept.
+template<typename H>
+auto note_asked_host(H& h, std::string_view host, long long t = now()) -> void {
+    web::auth::detail::Tx<H> tx(h);
+    h.exec("INSERT INTO durin_app_hosts (host, first_at, used) VALUES (?, ?, 0)"
+           " ON CONFLICT (host) DO UPDATE SET first_at = excluded.first_at WHERE used = 0", std::string(host), t);
+    h.exec("DELETE FROM durin_app_hosts WHERE used = 0 AND host <> ?1 AND host NOT IN"
+           " (SELECT host FROM durin_app_hosts WHERE used = 0 AND host <> ?1 ORDER BY first_at DESC, host LIMIT ?2)",
+           std::string(host), max_unused_hosts - 1);
+    tx.commit();
 }
 
 // ── users ────────────────────────────────────────────────────────────────────
@@ -357,23 +484,110 @@ inline auto valid_name(std::string_view n) -> bool {
            std::ranges::all_of(n, [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'; });
 }
 
-// How people see a name: "mary-ann" is "Mary-Ann". The stored name, which apps get, stays lower case.
-inline auto shown_name(std::string_view n) -> std::string {
-    std::string out(n);
-    bool start = true;
-    for (char& c : out) {
-        if (start) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        start = c == '-' || c == '.' || c == '_';
-    }
-    return out;
-}
-
 template<typename H>
 auto add_user(H& h, std::string_view user_id, std::string_view name, bool owner, long long t = now()) -> bool {
     if (name_taken(h, name)) return false;
     h.exec("INSERT INTO durin_users (user_id, name, owner, created_at) VALUES (?, ?, ?, ?)", std::string(user_id), std::string(name),
            owner ? 1 : 0, t);
     return true;
+}
+
+// ── which apps an account may use ────────────────────────────────────────────
+
+template<typename H>
+auto allowed(H& h, std::string_view user_id, std::string_view host) -> bool {
+    return h.template scalar<long long>("SELECT (SELECT owner FROM durin_users WHERE user_id = ?) = 1"
+                                        " OR EXISTS (SELECT 1 FROM durin_access WHERE user_id = ? AND app = ?)",
+                                        std::string(user_id), std::string(user_id), app_key(host))
+               .value_or(0) != 0;
+}
+
+template<typename H>
+auto apps_of(H& h, std::string_view user_id) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    for (auto& [app] : h.template query_as<std::string>("SELECT app FROM durin_access WHERE user_id = ? ORDER BY app", std::string(user_id))) {
+        out.push_back(std::move(app));
+    }
+    return out;
+}
+
+template<typename H>
+auto grant(H& h, std::string_view user_id, std::string_view app) -> bool {
+    const auto k = clean_app_key(app);
+    if (k.empty() || name_of(h, user_id).empty()) return false;
+    h.exec("INSERT OR IGNORE INTO durin_access (user_id, app) VALUES (?, ?)", std::string(user_id), k);
+    return true;
+}
+
+template<typename H>
+auto ungrant(H& h, std::string_view user_id, std::string_view app) -> void {
+    h.exec("DELETE FROM durin_access WHERE user_id = ? AND app = ?", std::string(user_id), clean_app_key(app));
+}
+
+// An app an owner can hand out: its name, and the app keys it answers on ("git" and "code" for one
+// app). With DURIN_APP_NAMES set, taken only from there, so hosts that are gone or never were apps don't
+// show; without it, the apps someone has signed in to and DURIN_CERT_HOSTS, by their keys.
+struct App {
+    std::string name;
+    std::vector<std::string> keys;
+    // The keys joined with '.', which no key holds: one value for a form or a button.
+    [[nodiscard]] auto joined() const -> std::string {
+        std::string out;
+        for (const auto& k : keys) out += (out.empty() ? "" : ".") + k;
+        return out;
+    }
+};
+
+inline auto named_apps(const Settings& s = settings()) -> std::vector<App> {
+    std::vector<App> out;
+    for (const auto& [k, name] : s.app_names) {
+        const auto key = clean_app_key(app_key(k));
+        if (key.empty()) continue;
+        auto it = std::ranges::find(out, name, &App::name);
+        if (it == out.end()) {
+            out.push_back({name, {key}});
+        } else if (std::ranges::find(it->keys, key) == it->keys.end()) {
+            it->keys.push_back(key);
+        }
+    }
+    std::ranges::sort(out, {}, &App::name);
+    return out;
+}
+
+template<typename H>
+auto apps_on_offer(H& h, const Settings& s = settings()) -> std::vector<App> {
+    if (auto named = named_apps(s); !named.empty()) return named;
+    std::vector<std::string> hosts;
+    for (auto& [host] : h.template query_as<std::string>("SELECT host FROM durin_app_hosts WHERE used = 1")) hosts.push_back(std::move(host));
+    hosts.insert(hosts.end(), s.cert_hosts.begin(), s.cert_hosts.end());
+    std::vector<App> out;
+    for (const auto& host : hosts) {
+        const auto key = clean_app_key(app_key(host));
+        if (key.empty() || !is_app_host(host, s) || std::ranges::find(out, key, &App::name) != out.end()) continue;
+        out.push_back({key, {key}});
+    }
+    std::ranges::sort(out, {}, &App::name);
+    return out;
+}
+
+// The apps to show for an account: those on offer, and any it has that is not among them, so that
+// every grant can be seen and taken away.
+inline auto with_granted(std::vector<App> apps, const std::vector<std::string>& granted) -> std::vector<App> {
+    for (const auto& key : granted) {
+        if (std::ranges::none_of(apps, [&](const App& a) { return std::ranges::find(a.keys, key) != a.keys.end(); })) {
+            apps.push_back({key, {key}});
+        }
+    }
+    return apps;
+}
+
+// The app keys in a joined value ("code.git").
+inline auto split_keys(std::string_view joined) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    for (const auto part : std::views::split(joined, '.')) {
+        if (auto k = clean_app_key(std::string_view(part.begin(), part.end())); !k.empty()) out.push_back(std::move(k));
+    }
+    return out;
 }
 
 // ── sessions ─────────────────────────────────────────────────────────────────
@@ -408,6 +622,10 @@ auto sign_in(H& h, std::string_view user_id, bool remember, const Settings& s = 
     if (sweep_due(t)) {
         h.exec("DELETE FROM durin_sessions WHERE expires_at < ? OR revoked_at < ?", t - 86400, t - 86400);
         h.exec("DELETE FROM durin_codes WHERE expires_at < ?", t);
+        // Sign-ups that stopped between the passkey and the name (a crash, a held database): no name, so
+        // they can never sign in. An hour old, so not one being made now.
+        h.exec("DELETE FROM auth_users WHERE created_at < ? AND NOT EXISTS (SELECT 1 FROM durin_users u WHERE u.user_id = auth_users.id)",
+               t - 3600);
     }
     const auto id = random_id();
     const auto token = random_token();
@@ -437,6 +655,7 @@ struct SessionRow {
     long long expires = 0;
     long long s_expires = 0;
     bool revoked = false; // the session or its sign-in
+    bool allowed = true;  // the account may use this host's app (always, at the auth host)
 };
 
 template<typename H>
@@ -444,15 +663,17 @@ auto session_row(H& h, const std::string& token_hash) -> std::optional<SessionRo
     // One statement: each is its own read transaction, and taking and dropping SQLite's shared lock is
     // most of the cost of a point read.
     auto rows = h.template query_as<std::string, std::string, std::string, std::string, long long, long long, long long,
-                                    std::optional<long long>, std::optional<long long>, long long, std::string>(
+                                    std::optional<long long>, std::optional<long long>, long long, std::string, long long>(
         "SELECT s.id, s.user_id, s.host, p.id, p.remember, p.last_seen_at, p.expires_at, p.revoked_at, s.revoked_at, s.expires_at,"
-        " COALESCE(u.name, '')"
+        " COALESCE(u.name, ''),"
+        " s.parent_id IS NULL OR COALESCE(u.owner, 0) = 1 OR EXISTS (SELECT 1 FROM durin_access a"
+        "  WHERE a.user_id = s.user_id AND a.app = substr(s.host, 1, instr(s.host, '.') - 1))"
         " FROM durin_sessions s JOIN durin_sessions p ON p.id = COALESCE(s.parent_id, s.id)"
         " LEFT JOIN durin_users u ON u.user_id = s.user_id"
         " WHERE s.token_hash = ? AND p.parent_id IS NULL",
         token_hash);
     if (rows.empty()) return std::nullopt;
-    auto& [sid, user_id, row_host, parent, remember, last_seen, expires, p_revoked, s_revoked, s_expires, name] = rows.front();
+    auto& [sid, user_id, row_host, parent, remember, last_seen, expires, p_revoked, s_revoked, s_expires, name, allowed] = rows.front();
     return SessionRow{.sid = std::move(sid),
                       .user_id = std::move(user_id),
                       .host = std::move(row_host),
@@ -462,12 +683,13 @@ auto session_row(H& h, const std::string& token_hash) -> std::optional<SessionRo
                       .last_seen = last_seen,
                       .expires = expires,
                       .s_expires = s_expires,
-                      .revoked = p_revoked.has_value() || s_revoked.has_value()};
+                      .revoked = p_revoked.has_value() || s_revoked.has_value(),
+                      .allowed = allowed != 0};
 }
 
 // Whether a session row lets its cookie in at `host` at time `t`.
 inline auto admits(const SessionRow& r, std::string_view host, const Settings& s, long long t) -> bool {
-    if (r.host != host || r.revoked || t >= r.expires || t >= r.s_expires) return false;
+    if (r.host != host || r.revoked || !r.allowed || t >= r.expires || t >= r.s_expires) return false;
     return r.remember != 0 || t - r.last_seen < s.idle_seconds;
 }
 
@@ -692,11 +914,13 @@ inline auto is_nonce_hash(std::string_view n) -> bool {
 }
 
 // A one-time code that lets `host` open a session under the sign-in `parent_id`, for the browser
-// that holds the nonce whose hash is `nonce_hash`.
+// that holds the nonce whose hash is `nonce_hash`. Clears the expired ones, so only about a minute's
+// codes are ever kept.
 template<typename H>
 auto mint_code(H& h, std::string_view parent_id, std::string_view host, std::string_view nonce_hash, const Settings& s = settings(),
                long long t = now()) -> std::string {
     const auto code = random_token();
+    h.exec("DELETE FROM durin_codes WHERE expires_at <= ?", t);
     h.exec("INSERT INTO durin_codes (code_hash, parent_id, host, nonce_hash, expires_at) VALUES (?, ?, ?, ?, ?)", hash(code),
            std::string(parent_id), std::string(host), std::string(nonce_hash), t + s.code_seconds);
     return code;
@@ -738,6 +962,7 @@ auto redeem_code(H& h, std::string_view code, std::string_view host, std::string
     h.exec("INSERT INTO durin_sessions (id, token_hash, user_id, host, parent_id, remember, created_at, last_seen_at, expires_at)"
            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
            id, hash(token), user_id, std::string(host), parent, remember, t, t, expires);
+    note_app_host(h, host, t);
     tx.commit();
     return Redeemed{{token, id}, remember != 0, expires};
 }
@@ -748,6 +973,21 @@ auto sign_out(H& h, std::string_view parent_id, long long t = now()) -> void {
     h.exec("UPDATE durin_sessions SET revoked_at = ? WHERE (id = ? OR parent_id = ?) AND revoked_at IS NULL", t, std::string(parent_id),
            std::string(parent_id));
     h.exec("DELETE FROM durin_codes WHERE parent_id = ?", std::string(parent_id));
+}
+
+// Sign out of one app: end that host's session only. The sign-in at the auth host and every other
+// app stay, as with any "Sign in with" provider. False if the cookie names no session for `host`.
+template<typename H>
+auto sign_out_app(H& h, std::string_view token, std::string_view host, long long t = now()) -> bool {
+    if (!token_ok(token)) {
+        return false;
+    }
+    const auto row = session_row(h, hash(token));
+    if (!row || row->host != host || row->sid == row->parent) {
+        return false;
+    }
+    h.exec("UPDATE durin_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", t, row->sid);
+    return true;
 }
 
 // End every sign-in the user has, on every device.
@@ -824,11 +1064,11 @@ auto remove_person(H& h, std::string_view user_id, bool allow_owner = false, lon
 enum class Link : std::uint8_t { member, owner };
 
 template<typename H>
-auto mint_link(H& h, Link kind, std::optional<std::string> by, long long lifetime, long long t) -> std::string {
+auto mint_link(H& h, Link kind, std::optional<std::string> by, long long lifetime, long long t, std::string_view apps = {}) -> std::string {
     h.exec("DELETE FROM durin_invites WHERE expires_at < ?", t);
     const auto code = random_token();
-    h.exec("INSERT INTO durin_invites (id, code_hash, created_by, owner, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)", random_id(),
-           hash(code), by, kind == Link::owner ? 1 : 0, t, t + lifetime);
+    h.exec("INSERT INTO durin_invites (id, code_hash, created_by, owner, created_at, expires_at, apps) VALUES (?, ?, ?, ?, ?, ?, ?)",
+           random_id(), hash(code), by, kind == Link::owner ? 1 : 0, t, t + lifetime, std::string(apps));
     return code;
 }
 
@@ -841,10 +1081,18 @@ auto mint_owner_link(H& h, const Settings& s = settings(), long long t = now()) 
 }
 
 
-// A one-use link code for one new account. Only its hash is stored.
+// A one-use link code for one new account, who may use `apps` (app keys). Only its hash is stored.
 template<typename H>
-auto mint_invite(H& h, std::string_view by, const Settings& s = settings(), long long t = now()) -> std::string {
-    return mint_link(h, Link::member, std::string(by), s.invite_seconds, t);
+auto mint_invite(H& h, std::string_view by, const Settings& s = settings(), long long t = now(), const std::vector<std::string>& apps = {})
+    -> std::string {
+    std::string list;
+    for (const auto& a : apps) {
+        const auto k = clean_app_key(a);
+        if (k.empty()) continue;
+        if (!list.empty()) list += ',';
+        list += k;
+    }
+    return mint_link(h, Link::member, std::string(by), s.invite_seconds, t, list);
 }
 
 template<typename H>
@@ -862,13 +1110,18 @@ auto is_owner_link(H& h, std::string_view code, long long t = now()) -> bool {
 }
 
 // Spend a link: what account it makes, or nothing if it was used, cancelled or has expired.
+struct Taken {
+    Link link = Link::member;
+    std::string apps;
+};
+
 template<typename H>
-auto take_invite(H& h, std::string_view code, long long t = now()) -> std::optional<Link> {
+auto take_invite(H& h, std::string_view code, long long t = now()) -> std::optional<Taken> {
     if (code.empty() || code.size() > 128) return std::nullopt;
-    const auto rows = h.template query_as<std::string, long long>(
-        "DELETE FROM durin_invites WHERE code_hash = ? AND expires_at > ? RETURNING id, owner", hash(code), t);
+    auto rows = h.template query_as<std::string, long long, std::string>(
+        "DELETE FROM durin_invites WHERE code_hash = ? AND expires_at > ? RETURNING id, owner, apps", hash(code), t);
     if (rows.empty()) return std::nullopt;
-    return std::get<1>(rows.front()) != 0 ? Link::owner : Link::member;
+    return Taken{std::get<1>(rows.front()) != 0 ? Link::owner : Link::member, std::move(std::get<2>(rows.front()))};
 }
 
 enum class Claim : std::uint8_t { made, name_taken, invite_bad };
@@ -879,17 +1132,40 @@ auto claim_account(H& h, std::string_view code, std::string_view user_id, std::s
     -> std::pair<Claim, std::optional<Link>> {
     web::auth::detail::Tx<H> tx(h);
     if (name_taken(h, name)) return {Claim::name_taken, std::nullopt};
-    const auto link = take_invite(h, code, t);
-    if (!link || !add_user(h, user_id, name, *link == Link::owner, t)) {
-        return {link ? Claim::name_taken : Claim::invite_bad, std::nullopt};
+    const auto taken = take_invite(h, code, t);
+    if (!taken || !add_user(h, user_id, name, taken->link == Link::owner, t)) {
+        return {taken ? Claim::name_taken : Claim::invite_bad, std::nullopt};
+    }
+    for (const auto part : std::views::split(std::string_view(taken->apps), ',')) {
+        if (const std::string_view app(part.begin(), part.end()); !app.empty()) grant(h, user_id, app);
     }
     tx.commit();
-    return {Claim::made, link};
+    return {Claim::made, taken->link};
+}
+
+// claim_account for a user the passkey step has just made. Unless the account is made, that user goes
+// again, passkey and all, also when the database refuses (it is held, or full) and this throws: the same
+// device can then try again with the same link. If even that fails, sign_in's sweep removes it later.
+template<typename H>
+auto claim_or_undo(H& h, std::string_view code, std::string_view user_id, std::string_view name, long long t = now())
+    -> std::pair<Claim, std::optional<Link>> {
+    try {
+        auto claimed = claim_account(h, code, user_id, name, t);
+        if (claimed.first != Claim::made) web::auth::delete_user(h, user_id);
+        return claimed;
+    } catch (...) {
+        try {
+            web::auth::delete_user(h, user_id);
+        } catch (...) { // NOLINT(bugprone-empty-catch): the first error is the one to report
+        }
+        throw;
+    }
 }
 
 struct Invite {
     std::string id;
     std::string by;
+    std::string apps;
     long long created_at = 0;
     long long expires_at = 0;
 };
@@ -897,11 +1173,11 @@ struct Invite {
 template<typename H>
 auto open_invites(H& h, long long t = now()) -> std::vector<Invite> {
     std::vector<Invite> out;
-    for (auto& [id, by, created, expires] : h.template query_as<std::string, std::string, long long, long long>(
-             "SELECT i.id, COALESCE(u.name, ''), i.created_at, i.expires_at FROM durin_invites i"
+    for (auto& [id, by, apps, created, expires] : h.template query_as<std::string, std::string, std::string, long long, long long>(
+             "SELECT i.id, COALESCE(u.name, ''), i.apps, i.created_at, i.expires_at FROM durin_invites i"
              " LEFT JOIN durin_users u ON u.user_id = i.created_by WHERE i.owner = 0 AND i.expires_at > ? ORDER BY i.created_at DESC",
              t)) {
-        out.push_back({std::move(id), std::move(by), created, expires});
+        out.push_back({std::move(id), std::move(by), std::move(apps), created, expires});
     }
     return out;
 }
@@ -912,6 +1188,19 @@ auto revoke_invite(H& h, std::string_view id) -> void {
 }
 
 // ── HTTP helpers ─────────────────────────────────────────────────────────────
+
+// On every response: no caching (but the app pages' sign-in script, which sets its own), no framing, no
+// referrer (sign-in addresses and invite links carry secrets in the query string), no sniffing, and
+// scripts only from this host.
+inline auto secure_headers(web::Response& resp) -> void {
+    auto& h = resp.headers.data;
+    if (!h.contains("Cache-Control")) h["Cache-Control"] = "no-store"; // only /.durin/signin.js sets its own
+    h["Referrer-Policy"] = "no-referrer";
+    h["X-Content-Type-Options"] = "nosniff";
+    h["X-Frame-Options"] = "DENY";
+    h["Content-Security-Policy"] =
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+}
 
 // The signed-in user at the auth host, from the request's cookie.
 template<typename H>
@@ -928,6 +1217,94 @@ auto owner_session(H& h, const web::Request& req) -> std::optional<Who> {
     auto who = auth_session(h, req);
     if (!who || !is_owner(h, who->user_id)) return std::nullopt;
     return who;
+}
+
+// Whether a POST to `host` came from a page on that host. /.durin/* on an app host takes no CSRF token
+// (Durin plants no cookie there), so the browser's own word decides: Sec-Fetch-Site when it sends one,
+// else Origin, else Referer. None of them, or "Origin: null": refused.
+inline auto same_site_post(const web::Request& req, std::string_view host) -> bool {
+    if (const auto site = req.headers.get("sec-fetch-site"); !site.empty()) {
+        return site == "same-origin";
+    }
+    auto on_host = [&](std::string_view url) {
+        constexpr std::string_view https = "https://";
+        if (!url.starts_with(https)) {
+            return false;
+        }
+        url.remove_prefix(https.size());
+        const auto authority = url.substr(0, url.find_first_of("/?#"));
+        return !authority.contains('@') && lower(strip_port(authority)) == host;
+    };
+    if (const auto origin = req.headers.get("origin"); !origin.empty()) {
+        return on_host(origin);
+    }
+    return on_host(req.headers.get("referer"));
+}
+
+// An app's name on the sign-in pages: from DURIN_APP_NAMES, by the whole host, then by its first label;
+// else the first label as it is ("video.example.com" is "video").
+inline auto app_name(std::string_view host, const Settings& s = settings()) -> std::string {
+    const auto label = host.substr(0, host.find('.'));
+    for (const std::string_view key : {host, label}) {
+        for (const auto& [k, name] : s.app_names) {
+            if (k == key) {
+                return name;
+            }
+        }
+    }
+    return std::string(label);
+}
+
+// Whether a request to /.durin/start is the browser opening it (a link, a redirect), so it may begin a
+// sign-in. A script's fetch or beacon that a signed-out app sent here (forward auth redirects any
+// signed-out request) must not: a new nonce cookie would replace the one the sign-in under way is
+// bound to, and its code would then be refused, costing another round and another Continue. Nor
+// may a prefetch. A browser that sends no Sec-Fetch-Mode is taken at its word.
+inline auto opens_sign_in(const web::Request& req) -> bool {
+    const auto mode = req.headers.get_view("sec-fetch-mode");
+    if (!mode.empty() && mode != "navigate") {
+        return false;
+    }
+    return !req.headers.get_view("sec-purpose").contains("prefetch") &&
+           !req.headers.get_view("purpose").contains("prefetch");
+}
+
+// For /.durin/start and /.durin/callback, together: 60 at once per visitor (a browser reopening a window
+// full of apps), then one a second. What start turns away unread (opens_sign_in) is not counted: a
+// signed-out page's images and polling must not use up its visitor's sign-in. Guards run outside the
+// global middleware, hence the headers here.
+inline auto handoff_guards() -> std::vector<web::Middleware> {
+    static const auto limit = web::rate_limit::Limiter::make({.burst = 60, .per_second = 1, .max_keys = 100'000});
+    return {[](const web::Request&, const web::Next& next) -> web::Response {
+                auto resp = next();
+                secure_headers(resp);
+                return resp;
+            },
+            web::rate_limit::by_key(limit, [](const web::Request& req) -> std::string {
+                if (req.path.path == "/.durin/start" && !opens_sign_in(req)) return {}; // no key: not limited
+                auto ip = web::rate_limit::client_ip(req);
+                return ip.empty() ? std::string("unknown") : ip;
+            })};
+}
+
+// The nonce a sign-in from this browser is bound to: the one it already holds, if any, so that a
+// second start (another tab, a double click) leaves the first sign-in's code good; else a new one.
+// The callback clears it once spent.
+inline auto start_nonce(std::string_view held) -> std::string {
+    const bool ours =
+        held.size() == 43 && std::ranges::all_of(held, [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+        });
+    return ours ? std::string(held) : random_token();
+}
+
+// Where "Use another account" lands after signing out at the auth host: the sign-in page for the same
+// app and the same browser (`rd` and `n` as the app host sent them), or nothing if they are not valid.
+inline auto sign_in_again(std::string_view rd, std::string_view nonce_hash) -> std::optional<std::string> {
+    if (!parse_target(rd) || !is_nonce_hash(nonce_hash)) {
+        return std::nullopt;
+    }
+    return "/?rd=" + sanitize::url_encode(rd) + "&n=" + std::string(nonce_hash);
 }
 
 inline auto set_cookie(web::Response& resp, const std::string& token, bool remember, long long max_age) -> void {
@@ -960,8 +1337,55 @@ inline auto start_url(std::string_view host, std::string_view path) -> std::stri
 // start address (carrying the original path, so sign-in can come back to it), as a 302 or, for
 // proxies that only take 2xx/401/403 (nginx auth_request), as a 401 carrying Location.
 // `session` answers who a cookie names at a host.
-template<typename Session>
-auto answer(const web::Request& req, bool redirect, const Session& session) -> web::Response {
+// App hosts a signed-out visitor has asked for, so far in this process: the first sight of each is
+// written to durin_app_hosts, so an app's landing page can ask for a passkey from its first visit on.
+// Bounded, so made-up host names cannot grow the list, or the writes, without end.
+class AppHostsSeen {
+public:
+    // Whether to write `host` down now.
+    auto first_sight(const std::string& host, long long t = now()) -> bool {
+        const std::scoped_lock lock(mutex_);
+        if (t < not_before_ || seen_.size() >= max_hosts || seen_.contains(host)) return false;
+        seen_.insert(host);
+        return true;
+    }
+    // The write failed: try again on a later visit, but not for a minute. A held database makes each try
+    // wait for seconds, which must not happen to every signed-out request.
+    auto failed(const std::string& host, long long t = now()) -> void {
+        const std::scoped_lock lock(mutex_);
+        seen_.erase(host);
+        not_before_ = t + 60;
+    }
+    auto clear() -> void { // for tests
+        const std::scoped_lock lock(mutex_);
+        seen_.clear();
+        not_before_ = 0;
+    }
+
+private:
+    static constexpr std::size_t max_hosts = 256;
+    std::mutex mutex_;
+    std::unordered_set<std::string> seen_;
+    long long not_before_ = 0;
+};
+
+inline auto app_hosts_seen() -> AppHostsSeen& {
+    static AppHostsSeen seen;
+    return seen;
+}
+
+// Whether a check for `asked` can have come from the proxy. A check carries that host, or Durin's own
+// address, as its Host. Another app's host, or the auth host, means a visitor opened the check address
+// through the proxy's /.durin/ rule and named `asked` in a header of their own.
+inline auto from_proxy(const web::Request& req, std::string_view asked, const Settings& s = settings()) -> bool {
+    const auto host = request_host(req);
+    return host == asked || (host != s.auth_host && !is_app_host(host, s));
+}
+
+// `signed_out` hears of each app host a visitor without a session asked for.
+template<typename Session, typename SignedOut = void (*)(const std::string&)>
+auto answer(const web::Request& req, bool redirect, const Session& session, const SignedOut& signed_out = [](const std::string&) {})
+    -> web::Response {
     const auto o = redirect ? original_forwarded(req) : original_url(req);
     if (!is_app_host(o.host)) {
         return web::Response{.body = "not a gated host", .content_type = "text/plain", .status = web::status::forbidden};
@@ -971,6 +1395,7 @@ auto answer(const web::Request& req, bool redirect, const Session& session) -> w
         ok.headers.data[settings().user_header] = std::move(*name);
         return ok;
     }
+    signed_out(o.host);
     const auto to = start_url(o.host, is_local_path(o.path) ? o.path : std::string_view("/"));
     if (redirect) return web::redirect(to, web::status::found);
     web::Response no{.body = "sign in", .content_type = "text/plain", .status = web::status::unauthorized};
@@ -1012,7 +1437,169 @@ auto forward_auth(const web::Request& req, bool redirect, const Reader& reader, 
             touch(w, row->parent, t);
         }
         return row->name;
-    });
+    },
+                  [&](const std::string& host) {
+                      if (!from_proxy(req, host) || !app_hosts_seen().first_sight(host)) return;
+                      try {
+                          auto w = writer();
+                          note_asked_host(w, host);
+                      } catch (const std::exception& e) { // only the passkey list misses it; the visitor goes on
+                          app_hosts_seen().failed(host);
+                          web::log::warn("durin: could not note app host {}: {}", host, e.what());
+                      }
+                  });
+}
+
+// ── passkey sign-in on an app's own page ─────────────────────────────────────
+//
+// An app's landing page can ask for the passkey itself (/.durin/signin.js), with no trip to the auth
+// host: passkeys keep the auth host as their RP ID, and the auth host lists the app origins that may
+// use it at /.well-known/webauthn (WebAuthn related origins). A browser without that support, or an
+// app host past the browser's limit, takes the auth host's sign-in page as before.
+
+// What a browser counts toward its limit of related sites: hosts under a domain with a dot share one
+// (the domain is taken to be a registrable name); under a single-label domain each host is its own.
+inline auto site_key(std::string_view host, const Settings& s = settings()) -> std::string {
+    std::string_view best;
+    for (const auto& d : s.domains) {
+        if (under(host, d) && d.size() > best.size()) best = d;
+    }
+    if (best.contains('.')) return std::string(best);
+    return std::string(host);
+}
+
+// Browsers honour the related origins of at most five sites, in the order listed; the rest are left
+// to the auth host's sign-in page.
+inline constexpr std::size_t max_related_sites = 5;
+
+// The app origins that may ask for the auth host's passkeys, for /.well-known/webauthn. First the hosts
+// someone has signed in to and DURIN_CERT_HOSTS, then those only asked for, which a stranger can make up:
+// they get what room is left. Within each: the auth host's own domain, then other domains with a dot,
+// then single-label ones (each of those hosts is a site of its own), so as many hosts as possible fit.
+template<typename H>
+auto related_origins(H& h, const Settings& s = settings()) -> std::vector<std::string> {
+    struct Listed {
+        int asked_only;
+        int rank;
+        std::string host;
+        auto operator<=>(const Listed&) const = default;
+    };
+    std::vector<Listed> hosts;
+    const auto add = [&](std::string host, bool used) {
+        if (!is_app_host(host, s)) return;
+        const auto key = site_key(host, s);
+        const int rank = !s.domains.empty() && key == s.domains.front() ? 0 : key.contains('.') && key != host ? 1 : 2;
+        hosts.push_back({used ? 0 : 1, rank, std::move(host)});
+    };
+    for (auto& [host, used] : h.template query_as<std::string, long long>("SELECT host, used FROM durin_app_hosts")) {
+        add(std::move(host), used != 0);
+    }
+    for (const auto& host : s.cert_hosts) add(host, true);
+    std::ranges::sort(hosts);
+    std::vector<std::string> sites;
+    std::vector<std::string> out;
+    for (const auto& [asked_only, rank, host] : hosts) {
+        const auto origin = "https://" + host;
+        if (std::ranges::find(out, origin) != out.end()) continue;
+        const auto key = site_key(host, s);
+        if (std::ranges::find(sites, key) == sites.end()) {
+            if (sites.size() >= max_related_sites) continue;
+            sites.push_back(key);
+        }
+        out.push_back(origin);
+    }
+    return out;
+}
+
+// Check a passkey answer given on the page of app host `host`: the challenge must be one this server
+// issued and unspent, the browser must say the page was https://<host>, the RP ID the auth host, and
+// the signature and counter must check out, as at the auth host (Revet's webauthn::verify_assertion).
+// The challenge is spent either way.
+template<typename H>
+auto finish_app_login(H& h, std::string_view host, std::string_view challenge_id, std::string_view credential_id_b64,
+                      std::string_view client_data_json_b64, std::string_view authenticator_data_b64,
+                      std::string_view signature_b64, std::string_view user_handle_b64 = {}, const Settings& s = settings(),
+                      long long t = now()) -> std::expected<web::auth::passkeys::LoggedIn, web::auth::passkeys::Failure> {
+    namespace pk = web::auth::passkeys;
+    using Kind = pk::Failure::Kind;
+    const auto fail = [](Kind k, std::optional<web::webauthn::Error> d = std::nullopt) {
+        return std::unexpected(pk::Failure{.kind = k, .detail = d});
+    };
+    if (!is_app_host(host, s) || pk::detail::too_big(client_data_json_b64, pk::detail::k_max_client_data) ||
+        pk::detail::too_big(authenticator_data_b64, pk::detail::k_max_authenticator_data) ||
+        pk::detail::too_big(signature_b64, pk::detail::k_max_signature) || user_handle_b64.size() > 256 ||
+        credential_id_b64.empty() || credential_id_b64.size() > 1400) {
+        return fail(Kind::bad_request);
+    }
+    const auto cdj = web::webauthn::base64url_decode(client_data_json_b64);
+    const auto ad = web::webauthn::base64url_decode(authenticator_data_b64);
+    const auto sig = web::webauthn::base64url_decode(signature_b64);
+    if (!cdj || !ad || !sig || cdj->empty() || ad->empty() || sig->empty()) return fail(Kind::bad_request);
+    std::optional<std::string> handle;
+    if (!user_handle_b64.empty()) {
+        handle = web::webauthn::base64url_decode(user_handle_b64);
+        if (!handle) return fail(Kind::bad_request);
+    }
+
+    web::auth::detail::Tx<H> tx(h);
+    const auto ch = pk::detail::consume_challenge(h, challenge_id, t);
+    if (!ch || ch->purpose != pk::detail::k_login) {
+        tx.commit();
+        return fail(Kind::challenge_invalid);
+    }
+    const auto rows = h.template query_as<std::string, std::string, long long>(
+        "SELECT user_id, public_key, sign_count FROM auth_passkeys WHERE credential_id = ?", std::string(credential_id_b64));
+    if (rows.empty()) {
+        tx.commit();
+        return fail(Kind::unknown_credential);
+    }
+    const auto& [user_id, public_key_b64, stored_count] = rows.front();
+    if (handle && *handle != user_id) {
+        tx.commit();
+        return fail(Kind::user_mismatch);
+    }
+    const auto public_key = web::webauthn::base64url_decode(public_key_b64);
+    if (!public_key) throw std::runtime_error("durin: stored passkey public key is corrupt");
+
+    const web::webauthn::Config rp{.rp_id = s.auth_host,
+                                   .origins = {"https://" + std::string(host)},
+                                   .require_user_verification = pk::config().rp.require_user_verification};
+    const auto verified =
+        web::webauthn::verify_assertion(rp, ch->challenge, *public_key, static_cast<std::uint32_t>(stored_count), *cdj, *ad, *sig);
+    if (!verified) {
+        tx.commit();
+        return fail(Kind::verification_failed, verified.error());
+    }
+    // Compare-and-swap on the counter, as the framework does, so two sign-ins racing on one passkey cannot both pass.
+    const auto won = h.template scalar<std::string>(
+        "UPDATE auth_passkeys SET sign_count = ?, backup_state = ?, last_used_at = ? WHERE credential_id = ? AND sign_count = ?"
+        " RETURNING credential_id",
+        static_cast<long long>(verified->sign_count), verified->backup_state ? 1 : 0, t, std::string(credential_id_b64),
+        stored_count);
+    if (!won) {
+        tx.commit();
+        return fail(Kind::verification_failed, web::webauthn::Error::sign_count_regressed);
+    }
+    tx.commit();
+    return pk::LoggedIn{user_id, std::string(credential_id_b64)};
+}
+
+// After a passkey check on an app's page: a sign-in (with no cookie at the auth host) and this app's
+// session under it, as the callback would open. Signing out everywhere at the auth host ends it too.
+template<typename H>
+auto sign_in_app(H& h, std::string_view user_id, std::string_view host, bool remember, const Settings& s = settings(), long long t = now())
+    -> Redeemed {
+    web::auth::detail::Tx<H> tx(h);
+    const auto parent = sign_in(h, user_id, remember, s, t);
+    const auto id = random_id();
+    const auto token = random_token();
+    const long long expires = t + (remember ? s.remember_seconds : s.max_seconds);
+    h.exec("INSERT INTO durin_sessions (id, token_hash, user_id, host, parent_id, remember, created_at, last_seen_at, expires_at)"
+           " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           id, hash(token), std::string(user_id), std::string(host), parent.session_id, remember ? 1 : 0, t, t, expires);
+    note_app_host(h, host, t);
+    tx.commit();
+    return Redeemed{{token, id}, remember, expires};
 }
 
 } // namespace durin

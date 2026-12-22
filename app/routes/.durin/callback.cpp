@@ -23,3 +23,7 @@ static auto render_get(const web::Request& req) -> web::Response {
     durin::set_cookie(resp, got->started.token, got->remember, got->expires_at - durin::now());
     return resp;
 }
+
+static auto route_guards() -> std::vector<web::Middleware> {
+    return durin::handoff_guards();
+}

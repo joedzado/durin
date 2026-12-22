@@ -1,5 +1,5 @@
 // Passkey sign-in, joining by link and "add a passkey". No libraries.
-// Buttons carry data-durin="signin" | "join" | "add" | "copy"; messages go to #durin-status.
+// Buttons carry data-durin="signin" | "join" | "add" | "copy" | "invite" | "close"; messages go to #durin-status.
 (function () {
   "use strict";
 
@@ -60,11 +60,15 @@
     if (!done.ok) throw new Error(reasons[done.json.error] || "Could not save the passkey.");
   }
 
+  // A press of the button while the automatic prompt waits replaces it (one request at a time).
+  let asking = null;
   async function signIn() {
     const start = await post("/passkey/login/options", {});
     if (!start.ok) throw new Error("Could not start. Try again.");
     const o = start.json.options;
-    const cred = await navigator.credentials.get({ publicKey: { ...o, challenge: dec(o.challenge) } });
+    if (asking) asking.abort();
+    asking = new AbortController();
+    const cred = await navigator.credentials.get({ publicKey: { ...o, challenge: dec(o.challenge) }, signal: asking.signal });
     const r = cred.response;
     const remember = document.getElementById("remember");
     const done = await post("/passkey/login/finish", {
@@ -79,7 +83,25 @@
     if (!done.ok) throw new Error("Sign-in failed.");
   }
 
-  async function run(kind) {
+  // Signed in: with ?rd= straight on to the app (go=1 skips "Sign in as …?", just answered), else the account page.
+  function onward() {
+    const u = new URL(location.href);
+    if (u.searchParams.has("rd")) u.searchParams.set("go", "1");
+    location.replace(u.href);
+  }
+
+  // quiet: an automatic start; a refusal (no click to allow it, or cancelled) leaves the button, without a message.
+  async function run(kind, quiet) {
+    if (kind === "invite") {
+      const d = document.getElementById("invite-dialog");
+      if (d && d.showModal) d.showModal();
+      return;
+    }
+    if (kind === "close") {
+      const d = document.getElementById("invite-dialog");
+      if (d) d.close();
+      return;
+    }
     if (kind === "copy") {
       const box = document.getElementById("invite-link");
       if (box) { box.select(); try { await navigator.clipboard.writeText(box.value); say("Link copied."); } catch (_) { say("Select the link and copy it."); } }
@@ -90,16 +112,18 @@
     try {
       if (kind === "signin") {
         await signIn();
-        location.reload(); // keeps ?rd=, so the server sends us on to the app
+        onward();
       } else if (kind === "join") {
         await register({ name: val("join-name"), invite: val("invite-code") });
-        location.reload(); // keeps ?rd=; a used ?invite= is ignored once signed in
+        onward(); // a used ?invite= is ignored once signed in
       } else {
         await register({});
         say("Passkey added.");
         if (window.htmx) htmx.ajax("GET", "/passkeys", { target: "#passkey-list", swap: "outerHTML" });
       }
     } catch (e) {
+      if (e && e.name === "AbortError") return; // replaced by a press of the button, which speaks for itself
+      if (quiet && e && e.name === "NotAllowedError") return say(""); // the button is still there
       say(e && e.name === "NotAllowedError" ? "Cancelled."
         : e && e.name === "InvalidStateError" ? "This device already has a passkey here."
         : (e && e.message) || "Something went wrong.");
@@ -122,6 +146,19 @@
   }
   readInvite();
   window.addEventListener("hashchange", readInvite);
+
+  // "Remember me" keeps its last answer on this device, so a sign-in that starts by itself uses it.
+  const remember = document.getElementById("remember");
+  if (remember) {
+    try { remember.checked = localStorage.getItem("durin-remember") === "1"; } catch (_) {}
+    remember.addEventListener("change", () => { try { localStorage.setItem("durin-remember", remember.checked ? "1" : "0"); } catch (_) {} });
+  }
+
+  // Sent here by an app's Sign in: that was the click, so ask for the passkey now, not after another one.
+  // Not when an invite opened the new-account form.
+  const autoStart = document.querySelector("[data-durin-auto]");
+  const joining = document.getElementById("join-block");
+  if (autoStart && !(joining && !joining.hidden)) run(autoStart.dataset.durinAuto, true);
 
   document.addEventListener("durin-note", (ev) => say(ev.detail && ev.detail.value));
   document.addEventListener("click", (ev) => {

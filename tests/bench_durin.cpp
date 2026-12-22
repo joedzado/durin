@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <map>
 #include <memory>
 #include <optional>
 #include <fstream>
@@ -78,6 +79,11 @@ namespace route_callback {
 namespace route_ask {
 #include "../app/routes/.durin/ask.cpp"
 } // namespace route_ask
+namespace route_logout {
+#include "../app/routes/.durin/logout.cpp"
+} // namespace route_logout
+[[maybe_unused]] const auto start_guards = &route_start::route_guards; // run by the server, not here
+[[maybe_unused]] const auto callback_guards = &route_callback::route_guards;
 
 namespace {
 
@@ -171,6 +177,7 @@ auto build_world(int users, int devices, std::string_view prefix = "user") -> Wo
         const std::string name = std::string(prefix) + std::to_string(u);
         const auto id = web::auth::find_or_create_user(h, "bench", name);
         if (!durin::add_user(h, id, name, u == 0, t)) std::_Exit(2);
+        for (const auto& host : k_hosts) durin::grant(h, id, durin::app_key(host)); // invited to every app
         for (int d = 0; d < devices; ++d) {
             const auto s = durin::sign_in(h, id, d % 2 == 0, durin::settings(), t);
             w.signins.push_back({id, s.token, s.session_id});
@@ -305,6 +312,7 @@ TEST_CASE("routes answer exactly as recorded") {
     const auto bob = web::auth::find_or_create_user(*h, "golden", "bob");
     REQUIRE(durin::add_user(*h, alice, "alice", true, t));
     REQUIRE(durin::add_user(*h, bob, "bob", false, t));
+    for (const auto& host : k_hosts) durin::grant(*h, bob, durin::app_key(host));
     const auto a = durin::sign_in(*h, alice, true, s, t);
     const auto b = durin::sign_in(*h, bob, false, s, t);
     const auto gone = durin::sign_in(*h, bob, false, s, t);
@@ -516,6 +524,150 @@ TEST_CASE("routes answer exactly as recorded") {
         FAIL("routes differ from " << golden_path() << "; see " << actual);
     }
     SUCCEED();
+}
+
+// An app's own Sign out button: a form on the app's page posting to its /.durin/logout.
+TEST_CASE("an app's Sign out ends that app's session only and goes to the app's front page") {
+    std::unique_ptr<W> h(new W(wdb())); // NOLINT: a handle cannot move
+    const long long t = durin::now();
+    const auto carol = web::auth::find_or_create_user(*h, "signout", "carol");
+    REQUIRE(durin::add_user(*h, carol, "carol", false, t));
+    durin::grant(*h, carol, "app");
+    durin::grant(*h, carol, "photos");
+    const auto in = durin::sign_in(*h, carol, false, durin::settings(), t);
+    const auto app = open_app(*h, in.session_id, "app.example.test", t);
+    const auto photos = open_app(*h, in.session_id, "photos.lab", t);
+    h.reset(); // the routes take their own handle
+    auto at = [&](std::string_view host, const std::string& token) {
+        return route_verify::render_get(proxied(host, "/", token)).status.code;
+    };
+    auto post = [&](std::string_view origin) {
+        auto req = direct("app.example.test");
+        if (!origin.empty()) {
+            req.headers.data["origin"] = std::string(origin);
+        }
+        req.cookies.data[std::string(durin::cookie_name)] = app;
+        return req;
+    };
+
+    // Cross-site, from another app, with no word on where it came from, or as a GET: nothing happens.
+    CHECK(route_logout::render_post(post("https://evil.com")).status.code == 403);
+    CHECK(route_logout::render_post(post("https://photos.lab")).status.code == 403);
+    CHECK(route_logout::render_post(post("null")).status.code == 403);
+    CHECK(route_logout::render_post(post("")).status.code == 403);
+    const auto got = route_logout::render_get(post("https://app.example.test"));
+    CHECK(got.status.code == 405);
+    CHECK(got.cookies.data.empty());
+    CHECK(at("app.example.test", app) == 200);
+
+    auto other_host = post("https://auth.example.test");
+    other_host.headers.data["host"] = "auth.example.test";
+    CHECK(route_logout::render_post(other_host).status.code == 404); // app hosts only
+
+    const auto out = route_logout::render_post(post("https://app.example.test"));
+    CHECK(out.status.code == 303);
+    CHECK(out.location == "/");
+    CHECK(out.cookies.data.at(std::string(durin::cookie_name)).empty());
+    CHECK(at("app.example.test", app) == 302);
+    CHECK(at("photos.lab", photos) == 200); // other apps stay signed in
+    {
+        auto r = wdb();
+        CHECK(durin::check(r, in.token, "auth.example.test")); // and so does the sign-in at the auth host
+    }
+    CHECK(route_logout::render_post(post("https://app.example.test")).status.code == 303); // again: still fine
+}
+
+// The landing page's Sign in, while the page's script still sends a request (a pagehide beacon) that forward
+// auth sends to /.durin/start; another tab's Sign in; then one Continue (the auth host mints the code for
+// the hash it was given, as GET /?rd=&n=&go=1 does). The code must open the app at once: no second round.
+TEST_CASE("from an app's Sign in, one Continue opens the app, whatever else the app's page sends to /.durin/start") {
+    for (const bool remember : {false, true}) {
+        CAPTURE(remember);
+        std::unique_ptr<W> h(new W(wdb())); // NOLINT: a handle cannot move
+        const auto dave = web::auth::find_or_create_user(*h, "oneclick", "dave");
+        if (durin::name_of(*h, dave).empty()) {
+            REQUIRE(durin::add_user(*h, dave, "dave", false));
+            durin::grant(*h, dave, "app");
+        }
+        const auto in = durin::sign_in(*h, dave, remember);
+        h.reset(); // the routes take their own handle
+
+        std::map<std::string, std::string> jar; // the browser's cookies on app.example.test
+        auto keep = [&](const web::Response& r) {
+            for (const auto& [k, v] : r.cookies.data) {
+                if (v.empty()) {
+                    jar.erase(k);
+                } else {
+                    jar[k] = v;
+                }
+            }
+        };
+        auto start = [&](std::string_view rd, std::initializer_list<std::pair<std::string, std::string>> headers) {
+            auto req = direct("app.example.test");
+            req.query.data["rd"] = std::string(rd);
+            for (const auto& [k, v] : headers) {
+                req.headers.data[k] = v;
+            }
+            for (const auto& [k, v] : jar) {
+                req.cookies.data[k] = v;
+            }
+            auto resp = route_start::render_get(req);
+            keep(resp);
+            return resp;
+        };
+        auto hash_in = [](const std::string& location) {
+            const auto at = location.rfind("&n=");
+            return at == std::string::npos ? std::string() : location.substr(at + 3);
+        };
+        const std::initializer_list<std::pair<std::string, std::string>> navigate = {{"sec-fetch-mode", "navigate"},
+                                                                                     {"sec-fetch-dest", "document"}};
+
+        // Sign in on the landing page.
+        const auto first = start("/inbox", navigate);
+        REQUIRE(first.status.code == 302);
+        const auto n = hash_in(first.location);
+        REQUIRE(durin::is_nonce_hash(n));
+
+        // The page's beacon, signed out: forward auth sends it to start, which must leave the nonce alone.
+        const auto beacon = route_verify::render_get(proxied("app.example.test", "/trace"));
+        REQUIRE(beacon.status.code == 302);
+        REQUIRE(beacon.location == "https://app.example.test/.durin/start?rd=%2Ftrace");
+        const auto fetched = start("/trace", {{"sec-fetch-mode", "cors"}, {"sec-fetch-dest", "empty"}});
+        CHECK(fetched.status.code == 401);
+        CHECK(fetched.cookies.data.empty());
+        CHECK(start("/", {{"sec-fetch-mode", "navigate"}, {"sec-purpose", "prefetch"}}).cookies.data.empty());
+
+        // Sign in again in another tab, or from a browser that sends no Sec-Fetch-*: the same nonce.
+        CHECK(hash_in(start("/", navigate).location) == n);
+        CHECK(hash_in(start("/", {}).location) == n);
+
+        // Continue, once.
+        std::string code;
+        {
+            auto w = wdb();
+            code = durin::mint_code(w, in.session_id, "app.example.test", n);
+        }
+        auto back = direct("app.example.test");
+        back.query.data["code"] = code;
+        back.query.data["rd"] = "/inbox";
+        for (const auto& [k, v] : jar) {
+            back.cookies.data[k] = v;
+        }
+        const auto opened = route_callback::render_get(back);
+        keep(opened);
+        REQUIRE(opened.status.code == 302);
+        CHECK(opened.location == "/inbox"); // in the app, not back at /.durin/start for another round
+        CHECK(opened.cookie_max_age.has_value() == remember);
+        CHECK_FALSE(jar.contains(std::string(durin::nonce_cookie_name))); // spent
+        REQUIRE(jar.contains(std::string(durin::cookie_name)));
+        const auto app =
+            route_verify::render_get(proxied("app.example.test", "/inbox", jar.at(std::string(durin::cookie_name))));
+        CHECK(app.status.code == 200);
+        CHECK(app.headers.get(durin::settings().user_header) == "dave");
+
+        // The next sign-in from this browser gets a new nonce.
+        CHECK(hash_in(start("/", navigate).location) != n);
+    }
 }
 
 // ── benchmarks (hidden: run by name) ─────────────────────────────────────────

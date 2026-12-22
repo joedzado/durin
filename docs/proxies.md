@@ -1,6 +1,6 @@
 # Proxy recipes
 
-Every app host needs two rules: `/.durin/*` goes to Durin, and everything else asks Durin first. The sign-in host just goes to Durin. Pass the `Host` header through unchanged.
+Every app host needs two rules: `/.durin/*` goes to Durin, and everything else asks Durin first. The sign-in host just goes to Durin. Pass the `Host` header through unchanged. For the check itself, give the proxy Durin's address as below, or a name outside your gated domains: a check sent to a gated name looks like a visitor's own request, and the app is then offered passkeys on its page only after a first sign-in.
 
 `install.sh` prints these with your host name filled in.
 
@@ -74,6 +74,8 @@ server {
     location / {
         proxy_pass http://127.0.0.1:3130;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Original-URL "";
         proxy_set_header X-Forwarded-For $remote_addr;
     }
 }
@@ -85,6 +87,8 @@ server {
     location /.durin/ {
         proxy_pass http://127.0.0.1:3130;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Original-URL "";
         proxy_set_header X-Forwarded-For $remote_addr;
     }
 
@@ -185,6 +189,7 @@ frontend web
     acl auth_host hdr(host) -i auth.example.com
     acl durin_path path_beg /.durin/
     http-request del-header Remote-User
+    http-request set-header X-Forwarded-Host %[req.hdr(host)]
     http-request set-header X-Original-URL https://%[req.hdr(host)]%[pathq]
     http-request lua.durin_auth if !auth_host !durin_path
     use_backend durin if auth_host or durin_path
@@ -198,7 +203,7 @@ backend app
     server a 127.0.0.1:8080
 ```
 
-`X-Original-URL` is set on every request, so a client's copy never gets through, and `Remote-User` is removed before the check can set it.
+`X-Original-URL` and `X-Forwarded-Host` are set on every request, so a client's copies never get through, and `Remote-User` is removed before the check can set it.
 
 ## Other proxies
 

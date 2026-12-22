@@ -162,13 +162,6 @@ TEST_CASE("names are lower-case labels that are safe as a header value") {
     CHECK(durin::valid_name(std::string(32, 'a')));
 }
 
-TEST_CASE("names are shown with capitals") {
-    CHECK(durin::shown_name("ann") == "Ann");
-    CHECK(durin::shown_name("mary-ann.o_neil") == "Mary-Ann.O_Neil");
-    CHECK(durin::shown_name("2cool") == "2cool");
-    CHECK(durin::shown_name("").empty());
-}
-
 TEST_CASE("a sign-in ends after idle time, after the maximum, and not at all for others' hosts") {
     Fixture f;
     W h(f.pool);
@@ -286,7 +279,7 @@ TEST_CASE("an invite makes one account, once, for a week, and is stored hashed")
     CHECK(durin::invite_ok(h, code, t + 1));
     CHECK(h.scalar<long long>("SELECT COUNT(*) FROM durin_invites WHERE code_hash = ?", code).value_or(-1) == 0);
     CHECK(durin::open_invites(h, t + 1).size() == 1);
-    CHECK(durin::take_invite(h, code, t + 2) == durin::Link::member);
+    CHECK(durin::take_invite(h, code, t + 2)->link == durin::Link::member);
     CHECK_FALSE(durin::take_invite(h, code, t + 3));
     CHECK_FALSE(durin::invite_ok(h, code, t + 3));
 
@@ -455,7 +448,7 @@ TEST_CASE("an owner link makes an owner, once, for an hour, and only the newest 
     CHECK(durin::invite_ok(h, code, t + 1));
     CHECK(durin::is_owner_link(h, code, t + 1));
     CHECK(durin::open_invites(h, t + 1).empty()); // not listed for anyone on the web
-    CHECK(durin::take_invite(h, code, t + 2) == durin::Link::owner);
+    CHECK(durin::take_invite(h, code, t + 2)->link == durin::Link::owner);
     CHECK_FALSE(durin::take_invite(h, code, t + 3));
     const auto late = durin::mint_owner_link(h, s, t);
     CHECK_FALSE(durin::take_invite(h, late, t + s.owner_link_seconds + 1));
@@ -463,5 +456,160 @@ TEST_CASE("an owner link makes an owner, once, for an hour, and only the newest 
     const auto ann = make_user(h, "ann", true); // an owner's own invites never make owners
     const auto invite = durin::mint_invite(h, ann, s, t);
     CHECK_FALSE(durin::is_owner_link(h, invite, t + 1));
-    CHECK(durin::take_invite(h, invite, t + 1) == durin::Link::member);
+    CHECK(durin::take_invite(h, invite, t + 1)->link == durin::Link::member);
+}
+
+TEST_CASE("signing out of an app ends that app's session only") {
+    Fixture f;
+    W h(f.pool);
+    const auto s = settings();
+    const auto ann = make_user(h, "ann", true);
+    const long long t = 4'000'000;
+    const auto in = durin::sign_in(h, ann, false, s, t);
+    auto open = [&](const std::string& host) {
+        const auto got =
+            durin::redeem_code(h, durin::mint_code(h, in.session_id, host, durin::hash("n"), s, t), host, "n", s, t);
+        REQUIRE(got);
+        return got->started.token;
+    };
+    const auto a = open("a.example.test");
+    const auto b = open("b.lab");
+
+    CHECK_FALSE(durin::sign_out_app(h, a, "b.lab", t + 1));                 // a cookie speaks for its own host only
+    CHECK_FALSE(durin::sign_out_app(h, in.token, "a.example.test", t + 1)); // the auth host's cookie is not an app's
+    CHECK_FALSE(durin::sign_out_app(h, "", "a.example.test", t + 1));
+    CHECK_FALSE(durin::sign_out_app(h, "made-up", "a.example.test", t + 1));
+    CHECK(durin::check(h, a, "a.example.test", s, t + 2));
+
+    CHECK(durin::sign_out_app(h, a, "a.example.test", t + 3));
+    CHECK_FALSE(durin::check(h, a, "a.example.test", s, t + 4));
+    CHECK(durin::check(h, b, "b.lab", s, t + 4));                    // other apps stay
+    CHECK(durin::check(h, in.token, "auth.example.test", s, t + 4)); // and so does the sign-in
+    const auto hosts = durin::hosts_of(h, in.session_id);
+    REQUIRE(hosts.size() == 1);
+    CHECK(hosts[0].host == "b.lab");
+
+    // Signing in to the app again opens a new session under the same sign-in.
+    const auto again = open("a.example.test");
+    CHECK(durin::check(h, again, "a.example.test", s, t + 5));
+}
+
+TEST_CASE("\"Use another account\" goes back to the sign-in for the same app and browser, or home") {
+    const auto n = durin::hash("x");
+    CHECK(durin::sign_in_again("https://a.example.test/p?q=1", n) ==
+          "/?rd=https%3A%2F%2Fa.example.test%2Fp%3Fq%3D1&n=" + n);
+    CHECK_FALSE(durin::sign_in_again("https://evil.com/", n));
+    CHECK_FALSE(durin::sign_in_again("https://auth.example.test/", n));
+    CHECK_FALSE(durin::sign_in_again("https://a.example.test/", "short"));
+    CHECK_FALSE(durin::sign_in_again("", ""));
+}
+
+TEST_CASE("an app's sign-out form must come from a page on that app's host") {
+    auto post = [](std::initializer_list<std::pair<std::string, std::string>> headers) {
+        web::Request req;
+        req.headers.data["host"] = "a.example.test";
+        for (const auto& [k, v] : headers) {
+            req.headers.data[k] = v;
+        }
+        return durin::same_site_post(req, "a.example.test");
+    };
+    CHECK(post({{"origin", "https://a.example.test"}}));
+    CHECK(post({{"origin", "https://A.Example.Test:443"}}));
+    CHECK(post({{"sec-fetch-site", "same-origin"}, {"origin", "null"}})); // a no-referrer page
+    CHECK(post({{"referer", "https://a.example.test/settings?x=1"}}));
+    CHECK_FALSE(post({}));
+    CHECK_FALSE(post({{"origin", "null"}}));
+    CHECK_FALSE(post({{"origin", "https://evil.com"}}));
+    CHECK_FALSE(post({{"origin", "https://b.example.test"}})); // another app is another site
+    CHECK_FALSE(post({{"origin", "http://a.example.test"}}));
+    CHECK_FALSE(post({{"origin", "https://a.example.test.evil.com"}}));
+    CHECK_FALSE(post({{"referer", "https://a.example.test@evil.com/"}}));
+    CHECK_FALSE(post({{"sec-fetch-site", "same-site"}, {"origin", "https://a.example.test"}}));
+    CHECK_FALSE(post({{"sec-fetch-site", "cross-site"}, {"origin", "https://a.example.test"}}));
+    CHECK_FALSE(post({{"origin", "https://evil.com"}, {"referer", "https://a.example.test/"}}));
+}
+
+TEST_CASE("an app is named by DURIN_APP_NAMES, else by its host's first label as it is") {
+    auto s = settings();
+    s.app_names = durin::app_names_from(
+        " video=Video, Money = Finance ,home-assistant=Home Assistant,notes.lab=Lab Notes,broken,=x,y=");
+    REQUIRE(s.app_names.size() == 4);
+    CHECK(durin::app_name("video.example.test", s) == "Video");
+    CHECK(durin::app_name("video.lab", s) == "Video");               // a label names it under every domain
+    CHECK(durin::app_name("money.example.test", s) == "Finance"); // keys are lower-cased, names kept as written
+    CHECK(durin::app_name("home-assistant.lab", s) == "Home Assistant");
+    CHECK(durin::app_name("notes.lab", s) == "Lab Notes");      // a whole host wins
+    CHECK(durin::app_name("notes.example.test", s) == "notes"); // unnamed: the label as it is, no capitals
+    CHECK(durin::app_name("a.b.example.test", s) == "a");
+    CHECK(durin::app_name("code.example.test") == "code"); // nothing set
+    CHECK(durin::app_names_from("").empty());
+}
+
+TEST_CASE("only the browser opening /.durin/start starts a sign-in, and a nonce it holds is kept") {
+    auto with = [](std::initializer_list<std::pair<std::string, std::string>> headers) {
+        web::Request req;
+        for (const auto& [k, v] : headers) {
+            req.headers.data[k] = v;
+        }
+        return durin::opens_sign_in(req);
+    };
+    CHECK(with({{"sec-fetch-mode", "navigate"}, {"sec-fetch-dest", "document"}}));
+    CHECK(with({}));                                    // a browser too old to say
+    CHECK_FALSE(with({{"sec-fetch-mode", "cors"}}));    // fetch() or sendBeacon() from the app's page
+    CHECK_FALSE(with({{"sec-fetch-mode", "no-cors"}})); // an image, a script
+    CHECK_FALSE(with({{"sec-fetch-mode", "same-origin"}}));
+    CHECK_FALSE(with({{"sec-fetch-mode", "navigate"}, {"sec-purpose", "prefetch"}}));
+    CHECK_FALSE(with({{"sec-fetch-mode", "navigate"}, {"sec-purpose", "prefetch;prerender"}}));
+    CHECK_FALSE(with({{"purpose", "prefetch"}}));
+
+    const auto held = durin::random_token();
+    CHECK(durin::start_nonce(held) == held);
+    const auto fresh = durin::start_nonce("");
+    CHECK(fresh.size() == 43);
+    CHECK(fresh != durin::start_nonce(""));
+    CHECK(durin::start_nonce("short") != "short");
+    CHECK(durin::start_nonce(std::string(43, '!')) != std::string(43, '!'));
+    CHECK(durin::start_nonce(std::string(44, 'a')).size() == 43);
+}
+
+TEST_CASE("minting a code clears the expired ones, found by an index") {
+    Fixture f;
+    W h(f.pool);
+    const auto s = settings();
+    const long long t = 8'000'000;
+    const auto uid = web::auth::find_or_create_user(h, "test", "codes-subject");
+    REQUIRE(durin::add_user(h, uid, "codes", false, t));
+    const auto in = durin::sign_in(h, uid, true, s, t);
+    for (int i = 0; i < 50; ++i) (void)durin::mint_code(h, in.session_id, "a.example.test", durin::hash("n"), s, t);
+    const auto live = durin::mint_code(h, in.session_id, "a.example.test", durin::hash("n"), s, t + s.code_seconds - 1);
+    CHECK(h.scalar<long long>("SELECT COUNT(*) FROM durin_codes").value_or(0) == 51); // none has expired yet
+    (void)durin::mint_code(h, in.session_id, "a.example.test", durin::hash("n"), s, t + s.code_seconds);
+    CHECK(h.scalar<long long>("SELECT COUNT(*) FROM durin_codes").value_or(0) == 2);
+    CHECK(durin::redeem_code(h, live, "a.example.test", "n", s, t + s.code_seconds));
+
+    std::string plan;
+    for (auto& [id, parent, unused, detail] : h.query_as<long long, long long, long long, std::string>(
+             "EXPLAIN QUERY PLAN DELETE FROM durin_codes WHERE expires_at <= 1")) {
+        plan += detail;
+    }
+    CAPTURE(plan);
+    CHECK(plan.contains("SEARCH"));
+}
+
+TEST_CASE("the hourly sweep removes sign-ups that never got a name, and nobody else") {
+    Fixture f;
+    W h(f.pool);
+    const auto s = settings();
+    const long long t = durin::now() + 40LL * 86400; // past any sweep another test made
+    const auto real = web::auth::find_or_create_user(h, "test", "real-subject");
+    REQUIRE(durin::add_user(h, real, "real", false, t));
+    const auto stranded = web::auth::find_or_create_user(h, "passkey", "stranded-subject");
+    const auto joining = web::auth::find_or_create_user(h, "passkey", "joining-subject");
+    h.exec("UPDATE auth_users SET created_at = ? WHERE id <> ?", t - 7200, joining);
+    h.exec("UPDATE auth_users SET created_at = ? WHERE id = ?", t - 10, joining); // another request is between its two steps
+    (void)durin::sign_in(h, real, false, s, t);
+    CHECK(web::auth::user_exists(h, real));
+    CHECK(web::auth::user_exists(h, joining));
+    CHECK_FALSE(web::auth::user_exists(h, stranded));
+    CHECK_FALSE(web::auth::find_user(h, "passkey", "stranded-subject"));
 }

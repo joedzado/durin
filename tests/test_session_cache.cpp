@@ -96,6 +96,7 @@ auto sign_up(const std::string& name) -> Signed {
     W h(pool());
     const auto id = web::auth::find_or_create_user(h, "test", name);
     REQUIRE(durin::add_user(h, id, name, false));
+    for (const char* app : {"app", "other", "photos"}) durin::grant(h, id, app); // invited
     const auto s = durin::sign_in(h, id, true);
     return {.user_id = id, .parent = s.session_id, .token = open_app(h, s.session_id, "app.lab")};
 }

@@ -44,9 +44,8 @@ static auto render_post(const web::Request& req) -> web::Response {
         return web::Response{.body = R"({"ok":true})", .content_type = "application/json"};
     }
     // Spend the link and keep the account together. A taken name leaves the link usable.
-    const auto [claim, link] = durin::claim_account(h, invite, done->user_id, name);
+    const auto [claim, link] = durin::claim_or_undo(h, invite, done->user_id, name);
     if (claim != durin::Claim::made) {
-        web::auth::delete_user(h, done->user_id);
         return claim == durin::Claim::name_taken ? web::api::error(web::status::conflict, "name_taken")
                                                  : web::api::error(web::status::forbidden, "invite");
     }
