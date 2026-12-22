@@ -97,7 +97,7 @@ server {
         proxy_pass http://127.0.0.1:3130/.durin/auth-request;
         proxy_pass_request_body off;
         proxy_set_header Content-Length "";
-        proxy_set_header X-Original-URL $scheme://$http_host$request_uri;
+        proxy_set_header X-Original-URL $scheme://$host$request_uri;
         proxy_set_header X-Forwarded-For $remote_addr;
     }
 
@@ -111,6 +111,8 @@ server {
     }
 }
 ```
+
+Keep `$host` in `X-Original-URL`, not `$http_host`: a request can name one host in its first line and another in its `Host` header. nginx picks the app by the first, `$http_host` is the second, and someone allowed into one app could open another.
 
 Don't answer a gated location with `return`: it runs before `auth_request` and skips the check. Proxy to the app instead.
 
